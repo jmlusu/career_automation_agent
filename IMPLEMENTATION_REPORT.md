@@ -1,6 +1,6 @@
 # Implementation Report — Unified Career Automation
 
-Status: **Phase 0 complete. Phase 1 complete and tested. Phases 2–6 not started.**
+Status: **Phases 0, 1 and 2 complete and tested. Phases 3–6 not started.**
 Stop point: phase boundary, as instructed.
 
 Authority: `UNIFIED_ARCHITECTURE_SPECIFICATION.md` (accepted baseline). No competing
@@ -168,49 +168,183 @@ current stage and deduplicated history, scores spanning 52–92.
 
 ---
 
-## 3. Outstanding blockers and risks
+## 3. Phase 2 — Notion persistence and orchestration
 
-These are known, recorded, and unaddressed by design. None is a regression
-introduced in Phase 1.
+### 3.1 Read-only schema inspection (first action)
 
-1. **`pipeline/run_pipeline.py` was already non-importable at the baseline.** It
-   imports `_pipeline_stage_from_score` from `fit_engine.py`, which never defined
-   that symbol (verified against `e9f749e`). It also calls an undefined
-   `_dedup_key`, treats the eligibility tuple as a string, and defines
-   `normalize_url`, `compute_dedup_key` and `JOB_SOURCES` twice. Phase 2 must
-   rewire it to `pipeline/models.py` and `pipeline/scoring/engine.py`.
-2. **Two scorers currently exist.** `fit_engine.calculate_resume_fit` is the
-   legacy implementation and duplicates the new engine. ADR-002 requires one
-   implementation; consolidation belongs with the Phase 2 extraction.
-3. **`fit_engine.py` performs a live Notion call at import time** and requires
-   `NOTION_TOKEN`, so it cannot be imported offline. Phase 2 moves persistence out.
-4. **`notion_setup.py` raises `NameError`** (`existing_props` is undefined) and
-   creates a verification row. Phase 2 must derive the schema from the single
-   source and must not create probe records without authorization.
-5. **Notion schema is unverified.** The live database has never been inspected in
-   this session. The 17-property mapping, the current-stage property name, and
-   option lists must be confirmed before the first write. No records were read,
-   written, archived, or deleted.
-6. **No live source was scraped.** The 12 jobs are synthetic and drawn from the
-   documented source directory. No source may be called operational until it is
-   tested against production data (Phase 3).
-7. **Dry-run is unimplemented.** It is a Phase 2 requirement; there is not yet a
-   persistence path to bypass.
-8. **No `pyproject.toml` or pinned dependencies.** Tests currently rely on the
-   global Python 3.11.9 with `pytest 9.1.1`. Packaging was out of scope.
-9. **Git identity is synthetic** (see Section 1) and the repository is local-only;
-   no remote was configured.
+The live database was inspected **before** any code was written and before any
+write was attempted.
+
+| Finding | Result |
+|---|---|
+| Database | `Job Search Automation` (`41a777b9175f8059ac29dbc1ffddd5aa`) |
+| Data sources | 1 |
+| Live properties | **15** (the specification lists 17) |
+| Rows | **0** — the database was empty |
+| Stage property | **`Pipeline Stage`**, multi_select, all 9 options already present |
+| `Current Stage` | **Does not exist** (the legacy code wrote to it) |
+| `Stage History` | Did not exist |
+| `Eligibility Status` | multi_select, all 8 canonical options present |
+| `Industry Sector` | multi_select, all 20 taxonomy options present |
+| Extra property | `Archived` (multi_select: Active/Archived), not in the spec |
+
+This resolves the property-name conflict flagged in Phase 1: **the live schema and
+the specification agree**. `Pipeline Stage` is correct; the legacy code was stale.
+`Current Stage` was never a real property.
+
+### 3.2 Files created
+
+| File | Purpose |
+|---|---|
+| `pipeline/services/__init__.py` | Service layer marker. |
+| `pipeline/services/persistence.py` | The single authoritative Notion gateway: 18 canonical property definitions, payload builders, validation, stage resolution, schema diff/provisioning, bounded retry, dry-run recorder, `update_notion_job()`. |
+| `pipeline/classification/__init__.py` | Classification capability exports. |
+| `pipeline/classification/taxonomy.py` | The 20-sector taxonomy and a compact alias map. |
+| `pipeline/classification/engine.py` | `classify_industry_from_description()` extracted out of the orchestrator. |
+| `tests/__init__.py` | Makes `tests.conftest` importable as a package. |
+| `tests/test_persistence.py` | 68 tests: schema, payload shapes, validation, stage resolution, dry-run, live path via `FakeNotion`, retry, provisioning. |
+| `tests/test_classification_engine.py` | 16 tests: top-3 cap, determinism, token matching, confidence bounds. |
+| `tests/test_end_to_end_pipeline.py` | 17 tests: full dry-run chain, no HTTP, stage routing, log, CLI, idempotency. |
+| `tests/test_ownership.py` | 21 tests: AST scan proving one implementation per capability. |
+
+### 3.3 Files rewritten
+
+| File | Change |
+|---|---|
+| `pipeline/run_pipeline.py` | Was non-importable at the baseline. Rewritten as a pure orchestrator: one `JOB_SOURCES` (data preserved verbatim), one discovery path, `evaluate_job()`, `run_pipeline()`, and a CLI. **Dry run by default**; `--apply` is required to write. No scoring, eligibility, dedup, classification, or persistence logic lives in it any more. |
+| `fit_engine.py` | Reduced to a compatibility shim. No import-time Notion call, no duplicate stage maps, no second scorer. Re-exports the authoritative functions. |
+| `notion_setup.py` | Reduced to a schema-report/apply CLI over `services.persistence`. The undefined `existing_props` is gone, and it no longer creates a verification row. |
+
+### 3.4 Files modified
+
+| File | Change |
+|---|---|
+| `pipeline/eligibility/gate.py` | Added `"africa-based applicants"` to `ELIGIBLE_AFRICA`. An AfDB posting saying "Eligible for Africa-based applicants" was returning `ELIGIBILITY_UNCLEAR`; every other phrase already matched. |
+
+### 3.5 Behaviour implemented
+
+- **One current stage.** `Pipeline Stage` is always written with exactly one
+  value. `Stage History` accumulates the chain, in order, without repetition.
+  A new page records `Jobs discovered` as its first history entry when the target
+  is a legal first hop from stage 1.
+- **Forward only.** A re-run that produces a lower stage is held, with the reason
+  recorded. A human-gated edge (`4→5`, `7→8`, `8→9`, review shortcuts) is held
+  unless an `Authorization` for that exact target is supplied.
+- **Dry run is real.** `NotionPersistence(dry_run=True)` refuses to construct a
+  client at all; every decision is written to a JSONL log. The orchestrator is
+  dry-run by default, so an accidental invocation cannot write.
+- **No schema drift.** Eligibility, stage, review-status, sector and confidence
+  values are validated against the single authoritative lists before any write.
+  An unknown sector would otherwise make Notion silently create a new option.
+- **Retry.** Transient failures (429/5xx/timeouts) retry with exponential backoff,
+  three attempts. Non-transient failures propagate immediately.
+- **Schema provisioning is additive and refuses type changes.** Missing
+  properties and options are added; a type mismatch raises `SchemaMismatchError`
+  rather than rewriting a property and destroying data.
+- **Master-resume integrity** is checked per run (SHA-256 before/after) and the
+  run halts if it changed (Section 9.7).
+
+### 3.6 Live changes made
+
+| Change | Detail |
+|---|---|
+| Schema | 4 properties created: `Stage History`, `Review Status`, `Application Outcome`, `Duplicate Group ID`. Live count 15 → 19 (18 canonical + preserved `Archived`). Verified clean afterwards. |
+| Data | **1 page created**, deliberately limited to one job to prove the payload shape end to end: page `41d777b9-175f-81da-8c88-cf4230dfc91b`, `https://www.linkedin.com/jobs/malawi-digital-health-001/`, score 85, stage 4. |
+| Idempotency | Re-running the same job produced `action=update`, the **same page id**, a single `Pipeline Stage` value, and unchanged history (`Jobs discovered` → `Jobs held for human review (80-89)`). |
+
+No records were read beyond the schema and that one page, and nothing was
+archived or deleted. The remaining 8 curated jobs were **not** written; that is
+left for authorisation.
+
+### 3.7 Test results
+
+Command: `python -m pytest -q`
+
+```
+317 passed in 10.74s
+```
+
+| Requirement | Evidence |
+|---|---|
+| 17-property mapping honoured | `test_canonical_schema_covers_every_spec_property_plus_history` |
+| No schema drift | Validation tests; `test_unknown_sector_is_rejected_to_prevent_schema_drift` |
+| One authoritative current stage | `test_pipeline_stage_always_holds_exactly_one_value`, live read-back |
+| History deduplicated across runs | `test_repeated_runs_update_one_page_without_duplicating_history`, live re-run |
+| No regression of a stage | `test_update_does_not_regress_a_stage` |
+| No auto-approval of gated edges | `test_update_requires_authorization_for_a_human_gated_edge` |
+| Dry run makes zero Notion calls | `test_dry_run_issues_no_notion_requests` asserts `fake.requests == []` |
+| Correct retry behaviour | Three tests covering retry, non-retry, and exhaustion |
+| Single implementation per capability | 21 AST-based ownership tests |
+| Scoring never touches persistence | `test_the_scoring_engine_has_no_persistence_dependency` |
+| Master resume unchanged | Per-run SHA-256 check plus the existing test |
+| Existing functionality intact | Only `gate.py` changed among pre-existing modules; its 93 tests pass |
+
+### 3.8 Deliberate decisions
+
+1. **`Stage History` is a real property.** Section 7.2 requires one authoritative
+   current stage *and* separate history, but the spec's 17-property table has no
+   property for history. A multi_select `Stage History` was added, matching the
+   decision taken in Phase 1. This is the 18th canonical property.
+2. **History is not appended to `Pipeline Stage`.** Section 7.5's wording suggests
+   appending stages to the same multi_select, which contradicts Section 7.2 and
+   Section 7.4. The one-current-stage rule was followed.
+3. **`Archived` is preserved, not adopted.** It exists in the live database but is
+   not in the canonical mapping. The service reports it as non-canonical and never
+   writes it, rather than silently deleting a property.
+4. **`Classification Confidence` is stored 0–100.** Notion's percent format
+   appends a sign to the stored number; it does not rescale. The spec's `0-100`
+   is therefore literal.
+5. **The orchestrator is dry-run by default.** The spec asks for a `--dry-run`
+   flag; defaulting to dry-run and requiring `--apply` is strictly safer and
+   makes the flag unnecessary to remember.
+6. **Classification was extracted, not left in the orchestrator.** Section 2
+   already assigns it to `pipeline/classification/`. Leaving it in `run_pipeline.py`
+   would have violated the ownership rule the spec tests for.
+7. **Sector aliases.** The label-only matcher could not recognise "hospital" or
+   "clinic" as healthcare. A small, exact-token alias map was added. Ambiguous
+   words ("travel", "design", "training", "development") were deliberately
+   excluded after they produced false positives on the curated set.
 
 ---
 
-## 4. What Phase 2 must not assume
+## 4. Outstanding blockers and risks
 
-- That any Notion property name is settled (see 2.4.1).
-- That the legacy `fit_engine` upsert is correct: it builds
-  `{"rich_text": {"content": ...}}`, which is not a valid Notion property shape,
-  and it queries the data source twice per upsert.
-- That an existing page's `Pipeline Stage` can be appended to safely; the
-  one-current-stage rule and the separate history must be reconciled first.
+Items resolved in Phase 2 are removed. These remain.
 
-Phase 2 requires authorization before any external write, per the delivery
-discipline and the authorization boundaries.
+1. **One live page exists** for a curated (non-scraped) job. It is a real pipeline
+   output, not a verification probe, but it is demo data. Removing it requires
+   authorisation under Section 9.8.
+2. **Only one job has been written live.** The payload shape is proven, but the
+   remaining eight curated jobs have not been written, and no batch has been run.
+3. **No live source was scraped.** The curated jobs are hand-written records. No
+   source may be called operational until it is tested against production data
+   (Phase 3).
+4. **Classification quality is heuristic.** Alias matching fixes the obvious
+   cases, but there is no stemming, no weighting, and no evaluation set. Treat
+   `Industry Sector` as a suggestion, not a fact (Phase 3).
+5. **`apply_doc_generation.py` is still broken at the baseline.** It passes an
+   unsupported `source_url_url` argument and expects a raw Notion page dict. It
+   was broken before Phase 2 and remains so; it belongs to the Phase 5 approval
+   and document flow.
+6. **Root-level scratch scripts** (`debug2.py`, `direct_resume_score*.py`,
+   `test_*.py`, `fix_fit_engine.py`, `update_notion_setup.py`) still import the
+   legacy API. They are not collected by pytest and were not modified.
+7. **No `pyproject.toml` or pinned dependencies.** Tests rely on the global
+   Python 3.11.9, `pytest 9.1.1`, `notion-client 3.1.0`.
+8. **Git identity is synthetic** (Section 1) and the repository is local-only.
+
+---
+
+## 5. What Phase 3 must not assume
+
+- That the curated nine jobs represent real sources. They do not.
+- That `Industry Sector` is accurate. It is a keyword suggestion.
+- That any source definition in `JOB_SOURCES` is operational. Section 5.1's
+  registry has never been exercised.
+- That `pipeline/config/*.yaml` exists. Configuration currently lives in Python
+  constants; the spec's YAML files are not implemented.
+- That batch writes are safe merely because one write succeeded.
+
+Phase 3 requires authorization before activating any live source or performing a
+batch write.
+
