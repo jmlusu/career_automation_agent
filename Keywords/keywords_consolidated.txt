@@ -1,0 +1,442 @@
+# Consolidated keyword list for agnostic ATS resume-fit scoring
+# Merged from: us_job_keywords.txt + malawi_job_keywords.txt + professional_industry_sector_taxonomy.md
+# Format: one keyword per line, no hashtags
+# Total terms: 436
+# Keywords are 3-35 characters, no trailing colons, no | separators
+# These keywords are used by calculate_resume_fit() with single-mode (no keyword_source)
+academic institution
+academic research
+accounting and auditing
+actuarial science
+advanced manufacturing
+advertising
+agentic ai
+agribusiness
+agricultural engineering
+agricultural extension
+agricultural finance
+agricultural research
+agricultural technology (agtech)
+agroforestry
+ai adoption
+ai native business models
+ai strategy
+ai workflow automation
+anti-money laundering (aml)
+api architecture
+applied research
+architecture
+asset and wealth management
+automotive engineering
+aviation
+aws
+azure
+bilateral donor
+biotechnology
+biotechnology and synthetic biology
+board / non-executive
+broadcasting
+business continuity management
+business development
+business intelligence
+business process improvement
+business transformation
+candidate skill-match score
+capacity building
+carbon markets
+carbon portfolio
+change management
+chemical engineering
+child sponsorship
+circular economy
+civil and structural engineering
+claims management
+classification confidence
+classification evidence
+climate change and adaptation
+climate resilience
+climate technology (climatetech)
+climate-smart agriculture
+clinical research
+cloud computing and infrastructure
+cloud data architecture
+cloud strategy
+commercial agriculture
+commercial banking
+commercial law
+commercial operations
+community development
+community health
+compensation and benefits
+construction engineering
+construction management
+consultancy
+consulting and advisory
+consulting firm
+consumer goods
+content management
+contract management
+corporate communications
+corporate finance
+corporate governance
+corporate law
+corporate security
+corporate training
+credit risk
+crisis management
+curriculum development
+customer experience
+customer journey
+customer relationship management
+customs and trade facilitation
+cybersecurity
+data architect
+data architecture
+data catalog
+data engineering
+data engineering and architecture
+data governance
+data modeling
+data platform architect
+data platforms
+data protection and privacy
+data quality
+data science and analytics
+data strategy
+data warehouse
+data, analytics and research
+decision support
+defence and military services
+design thinking
+destination marketing
+development finance
+development finance institution
+development programme management
+development research
+dhis2
+did
+digital advisory
+digital assets and tokenisation
+digital government
+digital health
+digital identity
+digital learning
+digital marketing
+digital media
+digital payments and mobile money
+digital public infrastructure
+digital transformation
+disability
+disability inclusion
+disaster risk reduction
+donor and grant management
+donor funded programmes
+donor proposal
+e-commerce
+economic and policy consulting
+economic planning
+ecotourism
+education policy
+educational technology (edtech)
+electrical engineering
+electricity and utilities
+eligibility status
+emergency management
+employee relations
+employment type
+energy management
+engineering and technical services
+enterprise architecture
+enterprise data architect
+enterprise data architecture
+enterprise risk management
+enterprise transformation
+environmental engineering
+environmental management
+environmental policy
+epidemiology
+ethics and integrity
+etl
+europe
+evaluation design
+events management
+executive advisory
+executive and general management
+executive recruitment
+executive reporting
+external audit
+facilities management
+faith based
+fast-moving consumer goods (fmcg)
+finance and accounting
+financial inclusion technology
+financial planning and analysis
+financial technology (fintech)
+fisheries and aquaculture
+fleet management
+flexible / distributed
+food and beverage management
+food manufacturing
+food processing
+food security
+food security and nutrition
+foundation / philanthropy
+foundation model
+franchise management
+freelance
+freight and cargo management
+fully remote
+gcp
+gender
+gender and social inclusion
+general insurance
+geography
+geospatial technology and gis
+global fund
+global health
+government / civil service
+government operations
+graduate programme
+grant management
+health economics
+health financing
+health informatics
+health information systems
+health system
+health systems strengthening
+healthcare administration
+higher education
+hospital
+hospital and clinical operations
+hospitality operations
+hotel management
+housing development
+hr information systems
+human accountability
+human capital consulting
+human resources
+human resources management
+humanitarian assistance
+hydropower
+ichis
+id: "data_engineering_architecture"
+id: "data_platform_architecture"
+id: "enterprise_data_architecture"
+illovo sugar
+impact evaluation
+independent consultancy
+independent contractor
+industrial automation
+industrial engineering
+industry relevance explanation
+information architect
+information technology (it)
+infrastructure development
+infrastructure finance
+insurance and reinsurance
+insurance technology
+internal audit
+international development
+international law
+international ngo
+international relations
+international relocation
+international trade
+internet of things (iot)
+internet service providers
+internship / graduate
+interoperability
+inventory management
+investment banking
+it service management
+job function
+journalism
+know your customer (kyc)
+kubernetes
+laboratory sciences
+last mile health
+last-mile distribution
+lead / principal
+leadership development
+learning and development
+legacy systems integration
+legal advisory
+legal and governance
+life insurance
+livestock and veterinary services
+llm
+local government
+local government administration
+localisation
+logframe
+logistics management
+m&e
+m&e evaluation
+malaria
+malawi
+management consulting
+manager
+manufacturing
+maritime and port operations
+market research
+marketing and communications
+marketing communications
+mechanical engineering
+media production
+medical devices and diagnostics
+mentorship
+merchandising
+merl
+microfinance
+microservices
+migration
+mining and mineral processing
+mobile network operations
+monitoring and evaluation
+monitoring and evaluation (m&e)
+monitoring evaluation learning
+monitoring, evaluation and learning
+multi agent systems
+multilateral institution
+multinational corporation
+national development planning
+national security
+natural resource management
+non-governmental organisation (ngo)
+north america
+nutrition
+oil and gas
+okr
+one acre fund
+operational risk
+operations and service delivery
+operations research
+organisation type
+organisational development
+other malawi locations
+pepfar
+performance management
+pharmaceuticals
+policy and public administration
+portfolio prioritization
+poverty reduction
+power generation and distribution
+primary and secondary education
+primary industry sector
+private equity and venture capital
+private sector
+process engineering
+procurement and strategic sourcing
+procurement and supply chain
+professional development
+programme and project management
+programme management
+project development
+project management
+prompt engineering
+property management
+psm
+public administration
+public financial management
+public health
+public information management
+public infrastructure
+public policy
+public procurement
+public relations
+public safety
+public sector advisory
+public sector reform
+public service management
+publicly listed company
+quality assurance and control
+quantity surveying
+quantum computing
+rdd
+real estate development
+refugee and migration services
+regulatory affairs
+regulatory compliance
+regulatory risk
+reinsurance
+renewable energy
+renewable energy engineering
+research
+research administration
+research institution
+resource mobilisation
+retail management
+risk and assurance
+risk and regulatory advisory
+risk intelligence
+risk management and compliance
+risk, audit and compliance
+robotics and autonomous systems
+rural development
+safeguarding
+sales and business development
+sales management
+satellite communications
+scientific research
+security operations
+senior manager
+seniority
+skills development
+small and medium enterprise (sme)
+smart cities
+social enterprise
+solar energy
+solution architecture
+solutions architect --- data
+southern africa
+space technology
+specialisation
+stakeholder engagement
+startup
+stata
+state-owned enterprise
+statistical analysis
+strategic communications
+strategic planning
+strategy and transformation
+strategy consulting
+subsector
+supply chain and agrilogistics
+supply chain engineering
+supply chain management
+supply chain technology
+sustainability and esg
+systems integration
+talent acquisition
+technical and vocational education
+technical solution assessment
+technology and it
+technology consulting
+technology governance
+telecommunications
+telecommunications and networking
+theory of change
+tourism development
+tourism management
+trade and export development
+transport infrastructure
+transportation management
+travel management
+travel-intensive
+treasury and capital markets
+underwriting
+united nations agency
+urban planning
+usaid
+value realization
+vendor management
+warehousing and distribution
+wash
+waste management
+water and sanitation
+water sanitation hygiene
+wholesale and distribution
+wildlife and conservation tourism
+work arrangement
+workforce planning
+world vision

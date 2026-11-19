@@ -1,0 +1,61 @@
+# Keywords for US-based AI/tech job matches
+# Derived from Jacob Mlusu Master Resume 2026 and core competencies
+ai strategy
+agentic ai
+multi agent systems
+ai workflow automation
+ai native business models
+enterprise architecture
+solution architecture
+data architecture
+enterprise data architecture
+systems integration
+interoperability
+cloud strategy
+aws
+azure
+gcp
+data platforms
+migration
+etl
+data governance
+data quality
+business intelligence
+executive reporting
+decision support
+data modeling
+data engineering
+legacy systems integration
+technology governance
+technical solution assessment
+ai adoption
+change management
+value realization
+executive advisory
+strategic planning
+programme management
+portfolio prioritization
+stakeholder engagement
+capacity building
+mentorship
+public sector digital transformation
+global health digital health systems
+international development
+donor funded programmes
+health information systems
+ichis
+dhis2
+merl
+monitoring evaluation learning
+llm
+foundation model
+prompt engineering
+microservices
+kubernetes
+data warehouse
+data catalog
+design thinking
+okr
+customer journey
+api architecture
+vendor management

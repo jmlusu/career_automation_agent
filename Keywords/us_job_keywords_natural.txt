@@ -1,0 +1,86 @@
+# Natural-language variants for US job keywords
+# These are the same keywords as us_job_keywords.txt but in natural language format
+# The fit_engine.py calculate_resume_fit() can use keyword_format="natural" to match these
+ai strategy
+agentic ai
+multi agent systems
+ai workflow automation
+ai native business models
+enterprise architecture
+solution architecture
+data architecture
+enterprise data architecture
+systems integration
+interoperability
+cloud strategy
+aws
+azure
+gcp
+data platforms
+migration
+etl
+data governance
+data quality
+business intelligence
+executive reporting
+decision support
+data modeling
+data engineering
+legacy systems integration
+technology governance
+technical solution assessment
+ai adoption
+change management
+value realization
+executive advisory
+strategic planning
+programme management
+portfolio prioritization
+stakeholder engagement
+capacity building
+mentorship
+public sector digital transformation
+global health digital health systems
+international development
+donor funded programmes
+health information systems
+ichis
+dhis2
+merl
+monitoring evaluation learning
+# Additional natural-language keywords derived from resume analysis
+digital transformation
+executive advisory
+stakeholder engagement
+capacity building
+value realization
+technical solution assessment
+cloud strategy
+data governance
+data quality
+business intelligence
+executive reporting
+decision support
+data modeling
+data engineering
+legacy systems integration
+technology governance
+ai adoption
+change management
+value realization
+executive advisory
+strategic planning
+programme management
+portfolio prioritization
+stakeholder engagement
+capacity building
+mentorship
+public sector digital transformation
+global health digital health systems
+international development
+donor funded programmes
+health information systems
+ichis
+dhis2
+merl
+monitoring evaluation learning

@@ -1,0 +1,103 @@
+# Natural-language variants for Malawi job keywords
+# These are the same keywords as malawi_job_keywords.txt but in natural language format
+# The fit_engine.py calculate_resume_fit() can use keyword_format="natural" to match these
+pepfar
+global fund
+who
+usaid
+dhis2
+ichis
+merl
+monitoring evaluation learning
+m&e
+data governance
+data quality
+programme management
+project management
+monitoring and evaluation
+m&e evaluation
+research
+evaluation design
+statistical analysis
+psm
+did
+rdd
+stata
+agriculture
+agroforestry
+carbon portfolio
+resource mobilisation
+donor proposal
+safeguarding
+localisation
+climate resilience
+child sponsorship
+faith based
+world vision
+one acre fund
+illovo sugar
+last mile health
+hospital
+health financing
+health system
+nutrition
+malaria
+wash
+water sanitation hygiene
+gender
+disability inclusion
+human accountability
+disability
+# Additional natural-language keywords derived from resume analysis
+public sector digital transformation
+global health digital health systems
+international development
+donor funded programmes
+health information systems
+ichis
+dhis2
+merl
+monitoring evaluation learning
+pepfar
+global fund
+who
+usaid
+# Resume-derived keywords
+enterprise data architecture
+technology strategy
+cloud computing
+aws
+azure
+dhis2
+ichis
+merl
+monitoring evaluation learning
+data governance
+data quality
+business intelligence
+executive reporting
+decision support
+programme management
+project management
+monitoring and evaluation
+national health information systems
+integrated community health information system
+capacity building
+stakeholder engagement
+value realization
+executive advisory
+strategic planning
+child sponsorship
+world vision
+last mile health
+hospital
+health financing
+health system
+nutrition
+malaria
+wash
+water sanitation hygiene
+gender
+disability inclusion
+human accountability
+disability
