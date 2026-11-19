@@ -1,0 +1,141 @@
+[
+  {
+    "title": "Program Manager - Digital Health",
+    "company": "Global Health Initiative",
+    "location": "Lilongwe, Malawi",
+    "description": "Lead digital health programmes for a PEPFAR-funded portfolio. DHIS2, iCHIS, MERL, data governance and project management expertise required. Malawian citizens encouraged to apply.",
+    "source_url": "https://www.jobcentre.mw/jobs/digital-health-pm?utm_source=newsletter",
+    "original_employer_vacancy_url": "https://careers.globalhealth.org/jobs/digital-health-pm",
+    "geography": "malawi",
+    "source_type": "malawi_job_board",
+    "expected_eligibility": "ELIGIBLE_MALAWI",
+    "expected_band": "90+"
+  },
+  {
+    "title": "Senior Data Scientist - Africa",
+    "company": "African Development Bank",
+    "location": "Abidjan, Cote d'Ivoire",
+    "description": "Lead data science initiatives across Africa development projects. Statistical analysis, machine learning and DHIS2 integration. African citizens are eligible.",
+    "source_url": "https://www.afdb.org/careers/senior-data-scientist-africa",
+    "original_employer_vacancy_url": "https://www.afdb.org/careers/senior-data-scientist-africa",
+    "geography": "africa",
+    "source_type": "institution_direct",
+    "expected_eligibility": "ELIGIBLE_AFRICA",
+    "expected_band": "<80"
+  },
+  {
+    "title": "Monitoring Evaluation and Learning Advisor",
+    "company": "World Vision International",
+    "location": "Remote (Eastern Africa Time)",
+    "description": "Design MERL frameworks for donor-funded programmes. DHIS2, monitoring and evaluation, data quality and reporting. Worldwide applicants welcome.",
+    "source_url": "https://www.himalayas.jobs/jobs/remote-merl-advisor",
+    "original_employer_vacancy_url": "https://www.wvi.org/careers/remote-merl-advisor",
+    "geography": "worldwide_remote",
+    "source_type": "remote_platform",
+    "expected_eligibility": "ELIGIBLE_WORLDWIDE",
+    "expected_band": "80-89"
+  },
+  {
+    "title": "Data Governance Consultant",
+    "company": "InnovateX",
+    "location": "New York, NY",
+    "description": "Enterprise data governance, data quality and data modelling consulting. Visa sponsorship available for the right candidate.",
+    "source_url": "https://www.usajobs.gov/job/data-governance-consultant",
+    "original_employer_vacancy_url": "https://www.usajobs.gov/job/data-governance-consultant",
+    "geography": "sponsorship_required",
+    "source_type": "relocation_visa",
+    "expected_eligibility": "SPONSORSHIP_CONFIRMED",
+    "expected_band": "<80"
+  },
+  {
+    "title": "Enterprise Data Architect",
+    "company": "Gulf Systems Group",
+    "location": "Dubai, United Arab Emirates",
+    "description": "Enterprise data architecture and cloud migration. Relocation required; the role is based full time in Dubai.",
+    "source_url": "https://www.careerjet.ae/jobs/enterprise-data-architect",
+    "original_employer_vacancy_url": "https://gulfsystems.example/careers/enterprise-data-architect",
+    "geography": "relocation",
+    "source_type": "general_platform",
+    "expected_eligibility": "RELOCATION_REQUIRED",
+    "expected_band": "80-89"
+  },
+  {
+    "title": "Programme Coordinator",
+    "company": "Regional Development Trust",
+    "location": "Nairobi, Kenya",
+    "description": "Coordinate programme delivery, reporting and partner liaison for a regional development portfolio.",
+    "source_url": "https://www.devex.com/jobs/programme-coordinator-001",
+    "geography": "africa",
+    "source_type": "international_development",
+    "expected_eligibility": "ELIGIBILITY_UNCLEAR",
+    "expected_band": "<80"
+  },
+  {
+    "title": "Field Operations Officer",
+    "company": "Malawi Community Foundation",
+    "location": "Blantyre, Malawi",
+    "description": "Field operations role. Malawi residents only; international applicants will not be considered.",
+    "source_url": "https://www.careerad.mw/jobs/field-operations-officer",
+    "geography": "malawi",
+    "source_type": "malawi_job_board",
+    "expected_eligibility": "NOT_ELIGIBLE",
+    "expected_band": "<80"
+  },
+  {
+    "title": "Health Information Systems Lead",
+    "company": "Ministry of Health",
+    "location": "Lilongwe, Malawi",
+    "description": "This vacancy is now closed. DHIS2 and iCHIS leadership role. Malawian citizens encouraged to apply.",
+    "source_url": "https://www.health.gov.mw/jobs/his-lead-closed",
+    "geography": "malawi",
+    "source_type": "malawi_job_board",
+    "expected_eligibility": "CLOSED_OR_EXPIRED",
+    "expected_band": "<80"
+  },
+  {
+    "title": "Cloud Platform Engineer",
+    "company": "FinTech Scaleup",
+    "location": "Kigali, Rwanda",
+    "description": "Build and operate Kubernetes platform infrastructure. Must have Kubernetes and Terraform experience. African citizens are eligible.",
+    "source_url": "https://www.linkedin.com/jobs/view/cloud-platform-engineer-9911",
+    "geography": "africa",
+    "source_type": "general_platform",
+    "expected_eligibility": "ELIGIBLE_AFRICA",
+    "expected_band": "<80"
+  },
+  {
+    "title": "AI Strategy Director",
+    "company": "TechForward Inc.",
+    "location": "Austin, TX",
+    "description": "Lead AI strategy and enterprise transformation. Agentic AI, multi-agent systems and AI governance expertise required. Strategic advisory to the executive team.",
+    "source_url": "https://www.linkedin.com/jobs/view/ai-strategy-director-4421",
+    "geography": "worldwide",
+    "source_type": "general_platform",
+    "expected_eligibility": "ELIGIBILITY_UNCLEAR",
+    "expected_band": "80-89"
+  },
+  {
+    "title": "Digital Transformation Advisor",
+    "company": "Development Partner Facility",
+    "location": "Lilongwe, Malawi",
+    "description": "Advisory role supporting public-sector digital transformation, data governance and executive capability building. Malawian residents are encouraged to apply. Master degree preferred.",
+    "source_url": "https://www.reliefweb.int/job/digital-transformation-advisor-mw",
+    "original_employer_vacancy_url": "https://www.reliefweb.int/job/digital-transformation-advisor-mw",
+    "geography": "malawi",
+    "source_type": "international_development",
+    "expected_eligibility": "ELIGIBLE_MALAWI",
+    "expected_band": "80-89"
+  },
+  {
+    "title": "Program Manager - Digital Health (mirror)",
+    "company": "Global Health Initiative",
+    "location": "Lilongwe, Malawi",
+    "description": "Lead digital health programmes for a PEPFAR-funded portfolio. DHIS2, iCHIS, MERL, data governance and project management expertise required. Malawian citizens encouraged to apply.",
+    "source_url": "https://www.linkedin.com/jobs/view/digital-health-pm-7733",
+    "original_employer_vacancy_url": "https://careers.globalhealth.org/jobs/digital-health-pm",
+    "geography": "malawi",
+    "source_type": "general_platform",
+    "expected_eligibility": "ELIGIBLE_MALAWI",
+    "expected_band": "90+"
+  }
+]
