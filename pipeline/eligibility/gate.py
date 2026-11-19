@@ -73,6 +73,7 @@ STATUS_KEYWORDS: dict[str, tuple[str, ...]] = {
         "african citizens",
         "african residents",
         "african applicants",
+        "africa-based applicants",
         "across africa",
         "southern africa",
         "east africa",

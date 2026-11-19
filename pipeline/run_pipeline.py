@@ -1,211 +1,77 @@
-"""End-to-end job search pipeline: scrape → score → generate → log.
+"""The one authoritative orchestrator entry point.
 
-This script orchestrates the full workflow:
-  1. Load keyword lists and job titles
-  2. Scrape job listings (Playwright or test data)
-  3. Calculate resume-fit scores using fit_engine.py
-  4. Map scores to Pipeline Stage multi-select values
-  5. Update Notion with Overall Score, Pipeline Stage, and Eligibility Status
-  6. Classify industry sector (auto-suggest)
+The orchestrator owns sequencing only (Specification ADR-008). Every business
+rule lives in a dedicated module:
 
-Usage:
-    python run_pipeline.py
+===============  ==================================================
+Step             Authoritative implementation
+===============  ==================================================
+Deduplication    ``pipeline/models.py``
+Eligibility      ``pipeline/eligibility/gate.py``
+Scoring          ``pipeline/scoring/engine.py``
+Classification   ``pipeline/classification/engine.py``
+Stage routing    ``pipeline/models.py``
+Persistence      ``pipeline/services/persistence.py``
+===============  ==================================================
 
-Dependencies:
-    - pip install playwright
-    - pip install notion-client
-    - pip install python-dotenv
-    - Master resume at Master_Resume/Jacob Mlusu Master Resume 2026.md
-    - .env with NOTION_TOKEN and NOTION_DATABASE_ID
+Safety defaults
+---------------
+Running this module performs a **dry run** unless ``--apply`` is passed. In
+dry-run mode no Notion client is constructed and no HTTP request is made; the
+decisions are written to a JSONL log instead (Specification Section 9.4).
+
+Usage
+-----
+    python -m pipeline.run_pipeline                  # dry run, curated sources
+    python -m pipeline.run_pipeline --jobs-json FILE  # dry run, custom dataset
+    python -m pipeline.run_pipeline --apply           # write to Notion
 """
 
-import os
-import sys
+from __future__ import annotations
+
+import argparse
+import hashlib
 import json
-import re
-from datetime import date
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
-from dotenv import load_dotenv
+from typing import Any, Iterable, Sequence
 
-# Add project root to path
+from pipeline.classification.engine import classify_industry_from_description
+from pipeline.eligibility.gate import (
+    is_eligible,
+    parse_eligibility_from_description,
+)
+from pipeline.models import (
+    Job,
+    deduplicate,
+    initial_stage,
+    stage_index,
+)
+from pipeline.scoring.engine import calculate_resume_fit
+from pipeline.services.persistence import (
+    JobProperties,
+    NotionPersistence,
+    PersistenceResult,
+    load_local_environment,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
-load_dotenv()
-
-from fit_engine import calculate_resume_fit, _pipeline_stage_from_score, update_notion_job
-from pipeline.eligibility.gate import parse_eligibility_from_description, ELIGIBILITY_STATUSES
-
-# Configuration - support both notion_api_token (legacy) and NOTION_TOKEN (new)
-NOTION_TOKEN = os.getenv("NOTION_TOKEN") or os.getenv("notion_api_token")
-NOTION_DB_ID = os.getenv("NOTION_DATABASE_ID", "41a777b9175f8059ac29dbc1ffddd5aa")
-
-if not NOTION_TOKEN:
-    raise ValueError("Missing NOTION_TOKEN or notion_api_token in .env")
-
-# Industry sector options (20 major sectors from professional_industry_sector_taxonomy.md)
-# Used for auto-classification and top-3 suggestions
-INDUSTRY_SECTOR_OPTIONS = [
-    "Agriculture Forestry and Fishing",
-    "Mining Oil and Gas",
-    "Manufacturing and Industrial Production",
-    "Construction and Infrastructure",
-    "Energy Water and Utilities",
-    "Trade Retail and Wholesale",
-    "Transportation Logistics and Warehousing",
-    "Information Technology and Telecommunications",
-    "Financial Services and Insurance",
-    "Real Estate and Property",
-    "Professional Scientific and Technical Services",
-    "Public Administration and Government",
-    "Healthcare and Social Services",
-    "Education and Research",
-    "Hospitality Tourism and Recreation",
-    "Media Entertainment and Communications",
-    "International Development and Humanitarian Services",
-    "Environmental Services and Sustainability",
-    "Administrative and Support Services",
-    "Arts Culture and Creative Industries",
-]
+MASTER_RESUME_PATH = (
+    PROJECT_ROOT / "Master_Resume" / "Jacob Mlusu Master Resume 2026.md"
+)
+DEFAULT_LOG_PATH = PROJECT_ROOT / "artifacts" / "notion_dry_run.jsonl"
 
 
-# Industry Classification ────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Source directory
+# ---------------------------------------------------------------------------
 
-def classify_industry_from_description(description: str) -> dict:
-    """Classify a job into industry sectors based on keyword matching.
-
-    Auto-suggests top 3 sectors from the 20-option taxonomy by matching
-    job description text against INDUSTRY_SECTOR_OPTIONS.  Returns the
-    top 3 matches with confidence scores and evidence keywords.
-
-    Parameters
-    ----------
-    description : str
-        Full job description or job title + location text.
-
-    Returns
-    -------
-    dict
-        {
-            "sectors": [{"name": str, "confidence": int, "evidence": [str]}],
-            "all_matches": dict[str, int],  # sector_name -> match_count
-        }
-    """
-    text = (description or "").lower()
-    all_matches: dict[str, int] = {}
-
-    for sector in INDUSTRY_SECTOR_OPTIONS:
-        sector_lower = sector.lower()
-        # Split sector into component words and check each against text
-        sector_words = [w.strip() for w in sector_lower.split() if w.strip()]
-        match_count = sum(1 for kw in sector_words if kw in text and len(kw) > 3)
-        if match_count > 0:
-            all_matches[sector] = match_count
-
-    # Sort by match count descending, take top 3
-    sorted_sectors = sorted(all_matches.items(), key=lambda x: x[1], reverse=True)[:3]
-
-    sectors = []
-    for sector_name, match_count in sorted_sectors:
-        # Calculate confidence as percentage
-        confidence = min(match_count * 15, 100)
-
-        # Extract evidence: which sector keywords appeared in the text
-        evidence = []
-        sector_lower = sector_name.lower()
-        sector_words = [w.strip() for w in sector_lower.split() if w.strip()]
-        for kw in sector_words:
-            if kw in text and len(kw) > 3 and kw not in evidence:
-                evidence.append(kw)
-        # If no specific evidence found, use general category name
-        if not evidence:
-            evidence = [sector_name]
-
-        sectors.append({
-            "name": sector_name,
-            "confidence": confidence,
-            "evidence": evidence,
-        })
-
-    return {"sectors": sectors, "all_matches": all_matches}
-
-
-# Job Data ────────────────────────────────────────────────────────────────
-
-def normalize_url(url: str) -> str:
-    """Normalize a job posting URL for consistent comparison.
-
-    - Strip whitespace and lowercase
-    - Remove trailing slashes
-    - Remove known tracking parameters while preserving meaningful path
-      and query components (e.g., job ID, department slug).
-    """
-    import urllib.parse
-    url = url.strip()
-    parsed = urllib.parse.urlparse(url)
-    # Known tracking parameters to drop
-    tracking_params = {"utm_source", "utm_medium", "utm_campaign",
-                       "utm_term", "utm_content", "gclid", "fbclid",
-                       "msclkid", "dclid"}
-    # Keep only path + base parameters, drop tracking params and fragments
-    query_params = [
-        p for p in urllib.parse.parse_qsl(parsed.query)
-        if p[0] not in tracking_params
-    ]
-    # Reconstruct: keep path, keep non-tracking query params, drop fragment
-    normalized_query = urllib.parse.urlencode(query_params)
-    normalized = urllib.parse.urlunparse((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path.rstrip("/"),
-        parsed.params,
-        normalized_query,
-        "",  # fragment
-    ))
-    return normalized.lower()
-
-
-def compute_dedup_key(job: dict) -> str:
-    """Compute the primary deduplication key for a job.
-
-    Priority order:
-    1. source_url (normalized) - primary key, consistent with Notion page key
-    2. Fallback to original_employer_vacancy_url (normalized) if source_url is empty/None
-    3. Fallback to company + title + location (legacy, for jobs without URLs)
-
-    Returns a normalized string key. Jobs with the same key are considered
-    duplicates; only the first occurrence is kept.
-    """
-    # Step 1: source_url primary (normalized)
-    if job.get("source_url"):
-        return normalize_url(job["source_url"])
-
-    # Step 2: original_employer_vacancy_url fallback
-    if job.get("original_employer_vacancy_url"):
-        return normalize_url(job["original_employer_vacancy_url"])
-
-    # Step 3: legacy fallback
-    return "{}|{}|{}".format(
-        job["company"].lower().strip(),
-        job["title"].lower().strip(),
-        job["location"].lower().strip(),
-    )
-
-
-# Job boards / sources to scrape
-# In a real implementation, these would be actual job board URLs scraped via Playwright.
-# For now, we use a curated list of sample job descriptions that represent the
-# approved source directory from malawi_international_job_boards_automation.md
-# Sections 3.1-3.6 covered:
-#   3.1 Malawi-specific job boards and vacancy sources
-#   3.2 International development, NGO and humanitarian job sources
-#   3.3 Professional, corporate and general job platforms
-#   3.4 International remote-work platforms
-#   3.5 International relocation, work-permit and sponsorship discovery
-#   3.6 Regional and international institutions: direct career pages
-# Geography scopes (Section 4.1): Malawi, Africa-wide, Worldwide remote,
-#   EMEA, UTC+0 to UTC+3, International/relocation
-JOB_SOURCES = [
+#: Curated source directory used until ``pipeline/sources/registry.py`` is
+#: extracted in a later phase. Preserved verbatim from the previous
+#: orchestrator so no source definition was lost in the rewire.
+JOB_SOURCES: tuple[dict[str, str], ...] = (
     # === 3.1 Malawi-specific job boards and vacancy sources ===
     # CareerAd Malawi, Job Centre Malawi, Malawi Government Gazette
     {
@@ -293,396 +159,376 @@ JOB_SOURCES = [
     {
         "title": "Senior Data Scientist - Africa",
         "company": "African Development Bank",
-        "location": "Abidjan, Côte d'Ivoire",
+        "location": "Abidjan, Cote d'Ivoire",
         "description": "Lead data science initiatives for Africa development projects. Expertise in statistical analysis, machine learning, and DHIS2 integration. Eligible for Africa-based applicants.",
         "source_url": "https://www.afdb.org/senior-data-scientist-africa",
         "geography": "africa",
         "source_type": "institution_direct",
     },
-]
+)
 
 
+# ---------------------------------------------------------------------------
+# Result types
+# ---------------------------------------------------------------------------
 
-# Job Data ────────────────────────────────────────────────────────────────
 
-def normalize_url(url: str) -> str:
-    """Normalize a job posting URL for consistent comparison.
+@dataclass(frozen=True)
+class Evaluation:
+    """Everything the pipeline decided about one job."""
 
-    - Strip whitespace and lowercase
-    - Remove trailing slashes
-    - Remove known tracking parameters while preserving meaningful path
-      and query components (e.g., job ID, department slug).
-    """
-    import urllib.parse
-    url = url.strip()
-    parsed = urllib.parse.urlparse(url)
-    # Known tracking parameters to drop
-    tracking_params = {"utm_source", "utm_medium", "utm_campaign",
-                       "utm_term", "utm_content", "gclid", "fbclid",
-                       "msclkid", "dclid"}
-    # Keep only path + base parameters, drop tracking params and fragments
-    query_params = [
-        p for p in urllib.parse.parse_qsl(parsed.query)
-        if p[0] not in tracking_params
+    job: Job
+    eligibility_status: str
+    eligibility_evidence: tuple[str, ...]
+    eligible: bool
+    score: int | None
+    qualification_category: str | None
+    stage: str
+    required_failures: tuple[str, ...]
+    matched_competencies: tuple[str, ...]
+    industry_sectors: tuple[str, ...]
+    classification_confidence: float
+    classification_evidence: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.job.title,
+            "company": self.job.company,
+            "source_url": self.job.source_url,
+            "job_id": self.job.job_id,
+            "eligibility_status": self.eligibility_status,
+            "eligibility_evidence": list(self.eligibility_evidence),
+            "eligible": self.eligible,
+            "score": self.score,
+            "qualification_category": self.qualification_category,
+            "stage": self.stage,
+            "required_failures": list(self.required_failures),
+            "matched_competencies": list(self.matched_competencies),
+            "industry_sectors": list(self.industry_sectors),
+            "classification_confidence": self.classification_confidence,
+            "classification_evidence": list(self.classification_evidence),
+        }
+
+
+@dataclass
+class RunSummary:
+    """The outcome of one orchestrator run."""
+
+    dry_run: bool
+    discovered: int = 0
+    duplicates_dropped: int = 0
+    ambiguous: int = 0
+    evaluations: list[Evaluation] = field(default_factory=list)
+    results: list[PersistenceResult] = field(default_factory=list)
+    log_path: str | None = None
+    master_resume_hash_before: str = ""
+    master_resume_hash_after: str = ""
+
+    @property
+    def master_resume_unchanged(self) -> bool:
+        return self.master_resume_hash_before == self.master_resume_hash_after
+
+    @property
+    def stage_counts(self) -> dict[str, int]:
+        return dict(Counter(evaluation.stage for evaluation in self.evaluations))
+
+    @property
+    def eligibility_counts(self) -> dict[str, int]:
+        return dict(
+            Counter(evaluation.eligibility_status for evaluation in self.evaluations)
+        )
+
+    @property
+    def scores(self) -> list[int]:
+        return [
+            evaluation.score
+            for evaluation in self.evaluations
+            if evaluation.score is not None
+        ]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "discovered": self.discovered,
+            "duplicates_dropped": self.duplicates_dropped,
+            "ambiguous": self.ambiguous,
+            "stage_counts": self.stage_counts,
+            "eligibility_counts": self.eligibility_counts,
+            "scores": self.scores,
+            "master_resume_unchanged": self.master_resume_unchanged,
+            "log_path": self.log_path,
+            "evaluations": [evaluation.as_dict() for evaluation in self.evaluations],
+            "persistence": [result.summary() for result in self.results],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+
+def discover_jobs(search_date: date | None = None) -> list[Job]:
+    """Return the curated source directory as canonical job records."""
+    today = search_date or date.today()
+    discovered_at = datetime.now()
+    return [
+        Job.from_dict(
+            {
+                **source,
+                "search_date": today,
+                "discovery_timestamp": discovered_at,
+            }
+        )
+        for source in JOB_SOURCES
     ]
-    # Reconstruct: keep path, keep non-tracking query params, drop fragment
-    normalized_query = urllib.parse.urlencode(query_params)
-    normalized = urllib.parse.urlunparse((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path.rstrip("/"),
-        parsed.params,
-        normalized_query,
-        "",  # fragment
-    ))
-    return normalized.lower()
 
 
-def compute_dedup_key(job: dict) -> str:
-    """Compute the primary deduplication key for a job.
+def load_jobs(path: str | Path) -> list[Job]:
+    """Load jobs from a JSON array file (used for datasets and tests)."""
+    records = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("{} must contain a JSON array".format(path))
+    return [
+        Job.from_dict(
+            {
+                key: value
+                for key, value in record.items()
+                if not key.startswith("expected_")
+            }
+        )
+        for record in records
+    ]
 
-    Priority order:
-    1. source_url (normalized) - primary key, consistent with Notion page key
-    2. Fallback to original_employer_vacancy_url (normalized) if source_url is empty/None
-    3. Fallback to company + title + location (legacy, for jobs without URLs)
 
-    Returns a normalized string key. Jobs with the same key are considered
-    duplicates; only the first occurrence is kept.
-    """
-    # Step 1: source_url primary (normalized)
-    if job.get("source_url"):
-        return normalize_url(job["source_url"])
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
 
-    # Step 2: original_employer_vacancy_url fallback
-    if job.get("original_employer_vacancy_url"):
-        return normalize_url(job["original_employer_vacancy_url"])
 
-    # Step 3: legacy fallback
-    return "{}|{}|{}".format(
-        job["company"].lower().strip(),
-        job["title"].lower().strip(),
-        job["location"].lower().strip(),
+def evaluate_job(job: Job) -> Evaluation:
+    """Run eligibility, classification and (when eligible) scoring."""
+    status, evidence = parse_eligibility_from_description(job.description)
+    eligible = is_eligible(status)
+
+    classification = classify_industry_from_description(
+        " ".join(part for part in (job.title, job.description, job.location) if part)
+    )
+
+    if eligible:
+        score_result = calculate_resume_fit(
+            job.description, job.location, job_title=job.title
+        )
+        score: int | None = score_result.score
+        category: str | None = score_result.qualification_category
+        failures = score_result.required_failures
+        matched = score_result.matched_competencies
+    else:
+        # Rejected and closed jobs are never scored (Section 6.3).
+        score = None
+        category = None
+        failures = ()
+        matched = ()
+
+    stage = initial_stage(score if score is not None else 0, eligible=eligible)
+
+    return Evaluation(
+        job=job,
+        eligibility_status=status,
+        eligibility_evidence=tuple(evidence),
+        eligible=eligible,
+        score=score,
+        qualification_category=category,
+        stage=stage,
+        required_failures=tuple(failures),
+        matched_competencies=tuple(matched),
+        industry_sectors=classification.top_sectors,
+        classification_confidence=classification.avg_confidence,
+        classification_evidence=classification.evidence_keywords,
     )
 
 
-# Job boards / sources to scrape
-# In a real implementation, these would be actual job board URLs scraped via Playwright.
-# For now, we use a curated list of sample job descriptions that represent the
-# approved source directory from malawi_international_job_boards_automation.md
-# Sections 3.1-3.6 covered:
-#   3.1 Malawi-specific job boards and vacancy sources
-#   3.2 International development, NGO and humanitarian job sources
-#   3.3 Professional, corporate and general job platforms
-#   3.4 International remote-work platforms
-#   3.5 International relocation, work-permit and sponsorship discovery
-#   3.6 Regional and international institutions: direct career pages
-# Geography scopes (Section 4.1): Malawi, Africa-wide, Worldwide remote,
-#   EMEA, UTC+0 to UTC+3, International/relocation
-JOB_SOURCES = [
-    # === 3.1 Malawi-specific job boards and vacancy sources ===
-    # CareerAd Malawi, Job Centre Malawi, Malawi Government Gazette
-    {
-        "title": "Program Manager - Digital Health",
-        "company": "Global Health Initiative",
-        "location": "Lilongwe, Malawi",
-        "description": "PEPFAR Global Health Programme Manager - Lilongwe, DHIS2, iCHIS, MERL, Monitoring Evaluation Learning, USAID involvement required. Focus on digital health strategy and system strengthening.",
-        "source_url": "https://www.linkedin.com/jobs/malawi-digital-health-001/",
-        "geography": "malawi",
-        "source_type": "malawi_job_board",
-    },
-    {
-        "title": "Monitoring & Evaluation Officer",
-        "company": "Last Mile Health",
-        "location": "Blantyre, Malawi",
-        "description": "M&E Specialist - Malawi, DHIS2, merl, monitoring and evaluation, data governance, project management. Based in Blantyre with travel across Malawi.",
-        "source_url": "https://www.linkedin.com/jobs/malawi-m&e-002/",
-        "geography": "malawi",
-        "source_type": "malawi_job_board",
-    },
-    # === 3.2 International development, NGO and humanitarian job sources ===
-    # ReliefWeb, Devex, Impactpool, UNjobs
-    {
-        "title": "Humanitarian Programme Coordinator",
-        "company": "UN OCHA",
-        "location": "Geneva, Switzerland",
-        "description": "Coordinate humanitarian response operations globally. Expertise in emergency preparedness, needs assessment, coordination mechanisms, and donor management. Eligible for worldwide applicants.",
-        "source_url": "https://www.reliefweb.int/jobs/humanitarian-programme-coordinator",
-        "geography": "worldwide",
-        "source_type": "international_development",
-    },
-    {
-        "title": "MEL Advisor - Malawi",
-        "company": "International Rescue Committee",
-        "location": "Lilongwe, Malawi",
-        "description": "Design and manage MERL frameworks for health programmes. Expertise in DHIS2, iCHIS, MERL, statistical analysis, and programme management. Malawian citizens encouraged to apply.",
-        "source_url": "https://www.icr.org/jobs/mel-advisor-malawi",
-        "geography": "malawi",
-        "source_type": "international_development",
-    },
-    # === 3.3 Professional, corporate and general job platforms ===
-    # LinkedIn, Indeed, Glassdoor
-    {
-        "title": "AI Strategy Director",
-        "company": "TechForward Inc.",
-        "location": "Austin, TX",
-        "description": "Lead AI strategy and transformation for enterprise. Expertise in agentic AI, multi-agent systems, AI governance, and technology strategy required. Executive-level role.",
-        "source_url": "https://www.linkedin.com/jobs/us-ai-strategy-001/",
-        "geography": "worldwide",
-        "source_type": "general_platform",
-    },
-    {
-        "title": "Data Architecture Lead",
-        "company": "DataStream Corp.",
-        "location": "Remote",
-        "description": "Enterprise data architecture role focusing on data governance, data quality, and migration. AWS, Azure, and GCP experience required. DHIS2 integration a plus.",
-        "source_url": "https://www.linkedin.com/jobs/us-data-arch-002/",
-        "geography": "worldwide",
-        "source_type": "general_platform",
-    },
-    # === 3.4 International remote-work platforms ===
-    # Himalayas, Working Nomads, Remote OK
-    {
-        "title": "Remote MERL Specialist",
-        "company": "World Vision International",
-        "location": "Remote (Eastern Africa Time)",
-        "description": "Monitoring Evaluation Learning role for donor-funded programmes across Eastern Africa. DHIS2, merl, monitoring and evaluation expertise required. Worldwide applicants welcome.",
-        "source_url": "https://www.himalayas.jobs/jobs/remote-merl-specialist",
-        "geography": "worldwide_remote",
-        "source_type": "remote_platform",
-    },
-    # === 3.5 International relocation, work-permit and sponsorship discovery ===
-    # USAJOBS, EURES, MyVisaJobs
-    {
-        "title": "Data Governance Consultant",
-        "company": "InnovateX",
-        "location": "New York, NY",
-        "description": "Data governance and quality consulting role. Enterprise data architecture, data modeling, and governance framework design. Experience with DHIS2, iCHIS, and merl required. Visa sponsorship available.",
-        "source_url": "https://www.usajobs.gov/data-govern-consultant",
-        "geography": "sponsorship_required",
-        "source_type": "relocation_visa",
-    },
-    # === 3.6 Regional and international institutions: direct career pages ===
-    # African Development Bank, World Bank, UN agencies
-    {
-        "title": "Senior Data Scientist - Africa",
-        "company": "African Development Bank",
-        "location": "Abidjan, Côte d'Ivoire",
-        "description": "Lead data science initiatives for Africa development projects. Expertise in statistical analysis, machine learning, and DHIS2 integration. Eligible for Africa-based applicants.",
-        "source_url": "https://www.afdb.org/senior-data-scientist-africa",
-        "geography": "africa",
-        "source_type": "institution_direct",
-    },
-]
+def _job_properties(evaluation: Evaluation) -> JobProperties:
+    job = evaluation.job
+    return JobProperties(
+        source_url=job.source_url,
+        company=job.company,
+        job_title=job.title,
+        location=job.location,
+        score=evaluation.score,
+        eligibility_status=evaluation.eligibility_status,
+        stage=evaluation.stage,
+        stage_history=(),
+        industry_sectors=evaluation.industry_sectors,
+        classification_confidence=evaluation.classification_confidence,
+        classification_evidence=evaluation.classification_evidence,
+        search_date=job.search_date,
+        duplicate_group_id=job.duplicate_group_id,
+        review_status="New",
+    )
 
 
-# Job Discovery ────────────────────────────────────────────────────────────
-
-def discover_jobs():
-    """Return a list of job dicts from configured sources.
-
-    In a full implementation, this would use Playwright to scrape job boards
-    per the geography scopes (Section 4.1) and source directory
-    (Sections 3.1-3.6) from malawi_international_job_boards_automation.md.
-
-    For now, it returns the curated JOB_SOURCES list representing the approved
-    source directory, with each job tagged by geography and source type.
-
-    Each job dict includes a _search_date internal field set to today's date,
-    and a search_date field with the ISO date string.
-
-    Returns
-    -------
-    list[dict]
-        Jobs with geography and source_type metadata for eligibility and
-        filtering.  Each job dict includes: title, company, location,
-        description, source_url, geography, source_type, search_date,
-        _search_date (internal, not stored in Notion).
-    """
-    jobs = []
-    for src in JOB_SOURCES:
-        job = {
-            "title": src["title"],
-            "company": src["company"],
-            "location": src["location"],
-            "description": src["description"],
-            "source_url": src["source_url"],
-            "geography": src.get("geography", "unknown"),
-            "source_type": src.get("source_type", "unknown"),
-            "search_date": date.today(),
-            "_search_date": date.today(),
-        }
-        jobs.append(job)
-    return jobs
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
 
 
-# Pipeline Processing ───────────────────────────────────────────────────────
+def _hash_file(path: Path) -> str:
+    if not path.exists():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def process_jobs(jobs=None):
-    """Process jobs: determine eligibility, score, classify industry, map to
-    pipeline stage, and upsert to Notion."""
-    if jobs is None:
-        jobs = discover_jobs()
 
-    # Deduplication set: reset per pipeline run so each job is evaluated once
-    job_dedup_keys: set[str] = set()
+def run_pipeline(
+    jobs: Sequence[Job] | None = None,
+    *,
+    persistence: NotionPersistence | None = None,
+    dry_run: bool = True,
+    log_path: str | Path | None = None,
+) -> RunSummary:
+    """Process every job exactly once and persist the outcome."""
+    summary = RunSummary(dry_run=dry_run)
+    summary.master_resume_hash_before = _hash_file(MASTER_RESUME_PATH)
 
-    print("Processing {} jobs...".format(len(jobs)))
-    print("=" * 70)
+    service = persistence or NotionPersistence(
+        dry_run=dry_run,
+        log_path=log_path if log_path is not None else DEFAULT_LOG_PATH,
+    )
+    summary.log_path = str(service.log_path) if service.log_path else None
 
-    for job in jobs:
-        title = job["title"]
-        company = job["company"]
-        location = job["location"]
-        description = job["description"]
-        source_url = job["source_url"]
-        geography = job.get("geography", "unknown")
-        source_type = job.get("source_type", "unknown")
+    candidates = list(jobs) if jobs is not None else discover_jobs()
+    summary.discovered = len(candidates)
 
-        print("\n--- Job: {} at {} ---".format(title, company))
+    deduped = deduplicate(candidates)
+    summary.duplicates_dropped = len(deduped.dropped)
+    summary.ambiguous = len(deduped.ambiguous)
 
-        # --- Step 1: Deduplication check ---
-        dedup_key_val = _dedup_key(job)
-        if dedup_key_val in job_dedup_keys:
-            print("  [dedup] Skipping duplicate job (already processed): {}".format(company))
-            continue
-        job_dedup_keys.add(dedup_key_val)
+    for job in deduped.kept:
+        evaluation = evaluate_job(job)
+        summary.evaluations.append(evaluation)
+        summary.results.append(service.upsert(_job_properties(evaluation)))
 
-        # --- Step 2: Parse eligibility status from job description ---
-        eligibility_status = parse_eligibility_from_description(description)
-        print("  Eligibility: {}".format(eligibility_status))
+    summary.master_resume_hash_after = _hash_file(MASTER_RESUME_PATH)
+    if not summary.master_resume_unchanged:
+        raise RuntimeError(
+            "Master resume changed during the run; halting (Specification 9.7)"
+        )
+    return summary
 
-        # --- Step 3: Calculate resume-fit score (eligibility-gated) ---
-        #    Skip scoring for ineligible/closed roles; set score=0 and mark in Notion
-        #    Eligible jobs proceed to resume-fit scoring with consolidated keyword list
-        if eligibility_status in ("NOT_ELIGIBLE", "CLOSED_OR_EXPIRED"):
-            # Ineligible/closed: score is 0, skip resume-fit scoring
-            score = 0.0
-            stage_name = _pipeline_stage_from_score(score)
-            print("  Score: 0% (ineligible/closed role - scoring skipped)")
-        else:
-            # Eligible: calculate resume-fit score using consolidated keyword list
-            try:
-                score = calculate_resume_fit(
-                    description,
-                    location,
-                    resume_path="Master_Resume/Jacob Mlusu Master Resume 2026.md",
-                )
-            except Exception as e:
-                print("  Error calculating score: {}".format(e))
-                score = 0.0
-            # --- Step 3: Map score to Pipeline Stage ---
-            stage_name = _pipeline_stage_from_score(score)
 
-        # --- Step 4: Classify industry sector (auto-suggest top 3) ---
-        industry_classification = classify_industry_from_description(description)
-        top_sectors = industry_classification["sectors"]
-        sector_names = ", ".join(s["name"] for s in top_sectors) if top_sectors else "(none)"
-        print("  Industry sectors: {} ({})".format(sector_names, top_sectors))
-
-        # --- Step 5: Upsert to Notion ---
-        try:
-            # Prepare Industry Sector multi_select (top 3 from auto-classification)
-            industry_multi_select = []
-            if top_sectors:
-                for s in top_sectors:
-                    industry_multi_select.append({"name": s["name"]})
-
-            # Prepare Classification Evidence rich_text (comma-separated top evidence keywords)
-            evidence_parts = []
-            if top_sectors:
-                for s in top_sectors:
-                    ev = s["evidence"]
-                    if ev:
-                        ev_str = ", ".join(ev[:3])  # top 3 evidence keywords
-                        evidence_parts.append(ev_str)
-            evidence_text = "; ".join(evidence_parts) if evidence_parts else ""
-
-            # Prepare Classification Confidence number (average of top 3, or 0)
-            if top_sectors:
-                confidences = [s["confidence"] for s in top_sectors]
-                classification_confidence = round(sum(confidences) / len(confidences))
-            else:
-                classification_confidence = 0
-
-            result = update_notion_job(
-                source_url=source_url,
-                company=company,
-                job_title=title,
-                location=location,
-                score=score,
-                stage_name=stage_name,
-                # New properties for agnostic pipeline
-                eligibility_status=eligibility_status,
-                industry_sectors=industry_multi_select,
-                classification_evidence=evidence_text,
-                classification_confidence=classification_confidence,
-                # Search date for tracking when job was discovered
-                # Convert date object to ISO format string for Notion API
-                search_date=job["_search_date"].isoformat() if isinstance(job["_search_date"], date) else job["_search_date"],
+def format_summary(summary: RunSummary) -> str:
+    """Render a compact human-readable run report."""
+    lines = [
+        "Mode: {}".format("DRY RUN (no Notion calls)" if summary.dry_run else "APPLY"),
+        "Discovered: {}  duplicates dropped: {}  ambiguous: {}".format(
+            summary.discovered, summary.duplicates_dropped, summary.ambiguous
+        ),
+    ]
+    if summary.scores:
+        lines.append(
+            "Scores: min {}  max {}  mean {:.1f}".format(
+                min(summary.scores),
+                max(summary.scores),
+                sum(summary.scores) / len(summary.scores),
             )
+        )
+    lines.append(
+        "Master resume unchanged: {}".format(summary.master_resume_unchanged)
+    )
+    if summary.log_path:
+        lines.append("Log: {}".format(summary.log_path))
 
-            # Safely read back new properties from Notion response
-            props = result.get("properties", {})
+    lines.append("")
+    lines.append("Stages")
+    for stage, count in sorted(summary.stage_counts.items()):
+        lines.append("  {:4}  {}".format(count, stage))
 
-            # Eligibility Status
-            es_prop = props.get("Eligibility Status", {})
-            if isinstance(es_prop, dict) and es_prop.get("multi_select"):
-                ms = es_prop["multi_select"]
-                eligibility_names = ", ".join(opt["name"] for opt in ms) if ms else "(none)"
-            else:
-                eligibility_names = "(not set)"
-            print("  Eligibility Status: {}".format(eligibility_names))
+    lines.append("")
+    lines.append("Eligibility")
+    for status, count in sorted(summary.eligibility_counts.items()):
+        lines.append("  {:4}  {}".format(count, status))
 
-            # Industry Sector
-            is_prop = props.get("Industry Sector", {})
-            if isinstance(is_prop, dict) and is_prop.get("multi_select"):
-                ms2 = is_prop["multi_select"]
-                industry_names = ", ".join(opt["name"] for opt in ms2) if ms2 else "(none)"
-            else:
-                industry_names = "(not set)"
-            print("  Industry Sector: {}".format(industry_names))
-
-            # Classification Confidence
-            cc_prop = props.get("Classification Confidence", {})
-            if isinstance(cc_prop, dict) and cc_prop.get("number") is not None:
-                conf_val = cc_prop["number"]
-                print("  Classification Confidence: {}%".format(conf_val))
-            else:
-                print("  Classification Confidence: (not set)")
-
-            # Classification Evidence
-            ce_prop = props.get("Classification Evidence", {})
-            if isinstance(ce_prop, dict) and ce_prop.get("rich_text"):
-                ev_lines = ce_prop["rich_text"]
-                if ev_lines and len(ev_lines) > 0:
-                    ev_content = ev_lines[0].get("text", {}).get("content", "")
-                else:
-                    ev_content = ""
-            print("  Classification Evidence: {}".format(ev_content if ev_content else "(none)"))
-
-            print("  Score: {}%".format(score))
-        except Exception as e:
-            print("  Error updating Notion: {}".format(e))
+    lines.append("")
+    for result in summary.results:
+        lines.append(
+            "  {:8} {:>3}  {}".format(
+                result.action,
+                "-" if result.stage_after is None else _stage_number(result.stage_after),
+                result.source_url,
+            )
+        )
+        if result.blocked_reason:
+            lines.append("           stage held: {}".format(result.blocked_reason))
+    return "\n".join(lines)
 
 
-# Entry point ──────────────────────────────────────────────────────────────
+def _stage_number(stage: str) -> int:
+    return stage_index(stage)
 
-def main():
-    print("=" * 70)
-    print("JOB SEARCH PIPELINE: SCRAPE -> SCORE -> GENERATE -> LOG")
-    print("=" * 70)
-    print()
 
-    # Step 1: Discover jobs (from configured sources / Playwright scrape)
-    jobs = discover_jobs()
-    print("Discovered {} job(s)".format(len(jobs)))
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
-    # Step 2: Process each job - eligibility → classification → score → Notion log
-    process_jobs(jobs)
 
-    print()
-    print("Pipeline finished.")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m pipeline.run_pipeline",
+        description="Run the career automation pipeline.",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write to Notion. Without this flag the run is a dry run.",
+    )
+    parser.add_argument(
+        "--jobs-json",
+        metavar="PATH",
+        help="Load jobs from a JSON array instead of the curated source directory.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Process at most N jobs after deduplication.",
+    )
+    parser.add_argument(
+        "--log",
+        metavar="PATH",
+        default=None,
+        help="JSONL decision log (default: artifacts/notion_dry_run.jsonl).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the run summary as JSON instead of text.",
+    )
+    return parser
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
+
+    load_local_environment(PROJECT_ROOT)
+    jobs = load_jobs(args.jobs_json) if args.jobs_json else discover_jobs()
+    if args.limit is not None:
+        jobs = jobs[: max(0, args.limit)]
+
+    summary = run_pipeline(
+        jobs,
+        dry_run=not args.apply,
+        log_path=args.log,
+    )
+
+    if args.json:
+        print(json.dumps(summary.as_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_summary(summary))
+
+    if not summary.master_resume_unchanged:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
