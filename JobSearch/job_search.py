@@ -2860,7 +2860,7 @@ def search_ngojobs(ctx, page, cfg, queries, records, by_id, by_url, meta, budget
             /^https?:/.test(a.href) && !a.href.includes('ngojobsinafrica.com') &&
             /apply|grnh|recruit|jobs/i.test(a.href));
           return {desc: root.innerText.trim(),
-            title: document.querySelector('h1')?.innerText.trim() || '', company: '',
+            title: (document.querySelector('h1')?.childNodes[0]?.textContent || '').trim(), company: '',
             location: '', posted: '', closing: '', type: '', requirements: '',
             canonical: apply ? apply.href : ''};
         }""",
