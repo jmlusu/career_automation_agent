@@ -575,7 +575,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "enabled": true,
       "url": "https://unjobs.org/duty_stations/malawi",
       "method": "public /duty_stations/malawi catalogue; /vacancies/<id> detail pages with full descriptions",
-      "limitations": "Documented exception: robots.txt disallows all User-agent: * paths, but this board is enabled by explicit user instruction. Use only the public Malawi duty-station catalogue and vacancy pages, with no access-control bypass. There is no URL keyword search, so only the first unit is used and each listing is classified from real text. Verification or access-denied signals stop the board.",
+      "limitations": "Documented exception: robots.txt disallows all User-agent: * paths, but this board is enabled by explicit user instruction. Use only the public Malawi duty-station catalogue and vacancy pages, with no access-control bypass. There is no URL keyword search, so only the first unit is used and each listing is classified from real text. Cloudflare verification was observed on detail pages, so verification or access-denied signals stop the board and honest pending_detail listings are kept; no description is invented.",
       "budget": {
         "max_searches": 15,
         "max_pages_per_search": 1,
