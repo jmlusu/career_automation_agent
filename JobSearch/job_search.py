@@ -1,0 +1,3133 @@
+#!/usr/bin/env python
+"""Job Discovery Engine v1 — one script, one config/instruction file, one CSV dataset.
+
+Reads its configuration from job_search.md, searches real job boards with Playwright
+(installed Chrome channel), normalises/deduplicates vacancies into jobs.csv, scores them
+against the read-only master resume, and generates latest_report.md.
+
+Run: python "C:/Users/jmlus/OneDrive/Documents/Career/JobSearch/job_search.py"
+No applications are submitted. No fabricated vacancies are written.
+"""
+
+import csv
+import hashlib
+import html
+import json
+import re
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_FILE = ROOT / "job_search.md"
+JOBS_FILE = ROOT / "jobs.csv"
+REPORT_FILE = ROOT / "latest_report.md"
+
+FIELDS = [
+    "job_id", "job_title", "company", "location", "remote_status", "remote_eligibility",
+    "employment_type", "source_board", "source_url", "canonical_url", "date_posted",
+    "closing_date", "salary", "currency", "description", "requirements", "qualifications",
+    "search_keyword", "search_location", "search_unit", "units_seen", "date_discovered", "last_seen",
+    "status", "match_band", "brief_path", "document_status",
+    "match_score", "match_summary", "matched_qualifications", "missing_requirements",
+    "recommendation", "duplicate_sources",
+]
+SCORE_FIELDS = ["match_score", "match_summary", "matched_qualifications",
+                "missing_requirements", "recommendation"]
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+TODAY = datetime.now(timezone.utc).date().isoformat()
+
+# Derived from the "profile" object in job_search.md (one config file).
+SYNONYMS = {}
+EXTRA_TECH = {}
+NEGATIVE_TERMS = []
+NEGATIVE_GROUPS = {}
+
+
+def configure_profile(cfg):
+    global SYNONYMS, EXTRA_TECH, NEGATIVE_TERMS, NEGATIVE_GROUPS
+    prof = cfg.get("profile", {})
+    SYNONYMS = {k.lower(): [s.lower() for s in v]
+                for k, v in prof.get("synonyms", {}).items()}
+    for k, v in prof.get("related_expansions", {}).items():
+        SYNONYMS.setdefault(k.lower(), []).extend(s.lower() for s in v)
+    EXTRA_TECH = {}
+    for group in prof.get("skill_groups", []):
+        for term in group["terms"]:
+            t = term.lower()
+            if t not in TECH:
+                EXTRA_TECH[t] = max(1, round(group["weight"]))
+    NEGATIVE_GROUPS = {k: [t.lower() for t in v]
+                       for k, v in prof.get("negative_keywords", {}).items()}
+    NEGATIVE_TERMS = [t for values in NEGATIVE_GROUPS.values() for t in values]
+
+
+def norm_phrase(text):
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip()
+
+
+CURRENT_UNIT = {"id": "unknown", "label": "", "location": "",
+                "workplace": "", "eligibility_filter": True}
+
+
+def generate_units(cfg):
+    """Return the fixed location/workplace units scheduled for each enabled board.
+
+    There is no keyword search, rotation or day-of-year scheduling. Boards flagged
+    as catalogues use only the first unit and classify listings from real text.
+    """
+    units = cfg.get("search_units", [])
+    result = {}
+    for board in cfg.get("boards", []):
+        if not board.get("enabled"):
+            continue
+        result[board["name"]] = [
+            dict(u, family=u["id"], keyword=u["label"], locations=[],
+                 location=u["location"],
+                 unit_param=board.get("unit_params", {}).get(u["id"], ""))
+            for u in units
+        ]
+    return result
+
+
+# Scoring vocabulary: a term is credited only if it appears in BOTH the real
+# vacancy and the master resume (checked at runtime). Weights follow job_search.md.
+TECH = {
+    "enterprise data architecture": 4, "data architecture": 3, "enterprise architecture": 3,
+    "data governance": 2, "data integration": 2, "data quality": 2, "data modeling": 2,
+    "data engineering": 3, "etl": 2, "data warehouse": 2, "business intelligence": 2,
+    "data analytics": 3, "analytics": 1, "cloud": 2, "aws": 2, "azure": 1, "gcp": 1,
+    "solution architecture": 2, "systems integration": 2, "api": 1, "integration": 1,
+    "ai strategy": 3, "artificial intelligence": 2, "generative ai": 2, "llm": 2,
+    "agentic": 2, "rag": 1, "machine learning": 1, "python": 2, "sql": 2,
+    "tableau": 1, "power bi": 1, "looker": 1, "digital transformation": 3,
+    "architecture governance": 2, "program management": 2, "project management": 2,
+    "enterprise platforms": 2, "data platforms": 2, "stakeholder management": 1,
+    "monitoring": 1, "evaluation": 1, "business analysis": 1, "consulting": 1,
+    "data visualization": 2, "data systems": 2, "information systems": 2,
+    "data management": 2, "data collection": 1, "dashboard": 1, "reporting": 1,
+    "metadata": 1, "data lineage": 1, "data warehousing": 2, "cloud platform": 1,
+    "mel": 2, "merl": 2, "dhis2": 2, "ichis": 2, "advanced analytics": 2,
+    "decision support": 2, "data products": 1, "self-service analytics": 1,
+    "informatica": 1, "splunk": 1, "salesforce": 1, "statistical analysis": 1,
+    "ai": 1, "technology strategy": 2, "ict strategy": 2,
+}
+SENIORITY = {
+    "chief technology officer": 8, "chief data officer": 8, "chief innovation officer": 8,
+    "cto": 8, "cdo": 8, "director": 7, "head of": 7, "vice president": 6,
+    "principal": 6, "lead": 5, "architect": 5, "senior": 4, "manager": 4,
+    "consultant": 4, "advisor": 3, "specialist": 2,
+}
+RESPONSIBILITY = [
+    "strategy", "roadmap", "governance", "delivery", "stakeholder", "cross-functional",
+    "mentor", "capacity building", "requirements", "business case", "transformation",
+    "program management", "product management", "implementation", "decision support",
+    "advisory", "pre-sales", "vendor management", "procurement", "budget",
+    "team leadership", "technical governance", "change management",
+    "stakeholder engagement", "board-level", "cross-functional team", "technical advisory",
+    "program leadership", "portfolio", "business analysis", "requirements definition",
+    "roadmap development", "delivery governance", "change leadership", "mentoring",
+    "training", "capacity development", "grant management", "donor reporting",
+    "decision support", "evidence-based", "data-driven", "technical assistance",
+    "project delivery",
+]
+DOMAIN = [
+    "global health", "public health", "health", "international development", "public sector",
+    "government", "humanitarian", "nonprofit", "ngo", "pharmaceutical", "life sciences",
+    "telecom", "financial services", "banking", "energy", "utilities", "africa",
+    "emerging markets", "donor", "merl", "ict4d", "digital health",
+]
+# Discovery/recognition vocabulary only. A term here is reported as unverified
+# when absent from the resume; it never subtracts points or rejects a vacancy.
+DEGREE_TERMS = [
+    "bachelor", "bachelor's degree", "bachelor of science", "bachelor of arts",
+    "bsc", "bs", "ba", "master", "master's degree", "master of science",
+    "master of arts", "msc", "ms", "ma", "mba", "master of business administration",
+    "meng", "master of engineering", "mph", "master of public health", "mpa",
+    "master of public administration", "phd", "doctor of philosophy", "doctorate",
+    "doctoral degree", "dba", "doctor of business administration", "dsc",
+    "doctor of science", "professional degree", "graduate degree",
+    "postgraduate degree", "undergraduate degree", "associate degree", "diploma",
+    "postgraduate diploma", "certificate", "professional certificate",
+    "engineering", "chemical engineering", "computer engineering", "computer science",
+    "information technology", "information systems", "information management",
+    "data science", "data analytics", "business analytics", "analytics",
+    "artificial intelligence", "machine learning", "mathematics", "statistics",
+    "applied mathematics", "business administration", "project management",
+    "program management", "technology management", "engineering management",
+    "systems engineering", "systems management", "public health", "health informatics",
+    "health information management", "epidemiology", "economics",
+    "operations research", "industrial engineering",
+    "organizational development", "international development", "development studies",
+    "public administration", "public policy", "social sciences",
+    "monitoring and evaluation", "pmp", "project management professional", "capm",
+    "certified associate in project management", "pgmp", "program management professional",
+    "agile", "scrum", "scrum master", "prince2", "itil", "togaf", "six sigma", "lean",
+    "cloud certifications", "data certifications", "ai certifications",
+    "professional certifications", "technical certifications",
+]
+# Credential / eligibility gaps are labelled differently from tool gaps.
+CREDENTIAL_GAP_TERMS = {
+    "pmp", "capm", "pgmp", "prince2", "itil", "togaf", "mba", "phd", "doctorate",
+    "dba", "dsc", "cpa", "chartered accountant", "security clearance",
+    "us citizenship", "citizenship", "work authorization", "work permit",
+    "visa", "visa sponsorship", "registered nurse", "clinical licensure",
+    "medical licensure", "engineering licensure", "professional license",
+    "professional certification", "industry certification", "certification",
+}
+GAP_VOCAB = [
+    "sap", "oracle", "java", "c++", "c#", ".net", "php", "ruby", "javascript",
+    "typescript", "scala", "go", "rust", "r", "servicenow", "sharepoint", "jira",
+    "confluence", "microsoft dynamics", "salesforce", "kubernetes", "k8s", "docker",
+    "terraform", "ansible", "jenkins", "github actions", "gitlab", "gitlab ci",
+    "ci/cd", "spark", "hadoop", "snowflake", "databricks", "airflow", "dbt",
+    "kafka", "mongodb", "postgresql", "mysql", "sql server", "nosql", "redis",
+    "tableau", "power bi", "qlik", "looker", "informatica", "alteryx", "splunk",
+    "pentaho", "teradata", "marklogic", "tibco", "micro focus", "jmeter", "drupal",
+    "spss", "pmp", "capm", "pgmp", "prince2", "itil", "togaf", "mba", "phd",
+    "doctorate", "dba", "dsc", "cpa", "chartered accountant", "professional certification",
+    "security clearance", "us citizenship", "citizenship", "work authorization",
+    "work permit", "visa", "visa sponsorship", "registered nurse", "clinical licensure",
+    "medical licensure", "engineering licensure", "professional license",
+    "erp", "crm", "enterprise resource planning", "customer relationship management",
+    "python", "sql", "aws", "azure", "google cloud", "power platform", "sharepoint",
+]
+
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def load_config():
+    text = CONFIG_FILE.read_text(encoding="utf-8")
+    m = re.search(r"## CONFIG START\s+```json\s*(.*?)\s*```\s*## CONFIG END", text, re.S)
+    if not m:
+        raise SystemExit("BLOCKER: CONFIG block missing from job_search.md")
+    cfg = json.loads(m.group(1))
+    resume = Path(cfg["master_resume"])
+    if not resume.exists():
+        raise SystemExit(f"BLOCKER: master resume not found: {resume}")
+    cfg["_resume_text"] = resume.read_text(encoding="utf-8").lower()
+    return cfg
+
+
+def load_jobs():
+    records, by_url = {}, {}
+    if JOBS_FILE.exists():
+        with JOBS_FILE.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                records[row["job_id"]] = row
+                if row.get("canonical_url"):
+                    by_url[norm_url(row["canonical_url"])] = row
+    return records, by_url
+
+
+def save_jobs(records):
+    with JOBS_FILE.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in records.values():
+            w.writerow({k: r.get(k) or "unknown" for k in FIELDS})
+
+
+# ---------------------------------------------------------------- normalisation helpers
+
+def clean(text):
+    return re.sub(r"[ \t]+", " ", (text or "").replace("\xa0", " ")).strip()
+
+
+def norm_url(url):
+    p = urllib.parse.urlsplit(url or "")
+    drop = {"refid", "trackingid", "position", "pagenum", "original_referer", "lipi",
+            "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"}
+    q = urllib.parse.urlencode(sorted((k, v) for k, v in urllib.parse.parse_qsl(p.query)
+                                      if k.lower() not in drop))
+    path = p.path.rstrip("/") or "/"
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{path}" + (("?" + q) if q else "")
+
+
+def strip_html(raw):
+    parts = re.findall(
+        r"<div[^>]*jobPostingItemTitle[^>]*>(.*?)</div>\s*<div[^>]*jobPostingItemContent[^>]*>(.*?)</div>",
+        raw or "", re.I | re.S)
+    if parts:
+        out = []
+        for label, body in parts:
+            label = clean(html.unescape(re.sub(r"<[^>]+>", " ", label)))
+            body = clean(html.unescape(re.sub(r"<[^>]+>", " ", body)))
+            if body:
+                out.append(f"{label}: {body}" if label else body)
+        return "\n".join(out)
+    return clean(html.unescape(re.sub(r"<[^>]+>", " ", raw or "")))
+
+
+def detect_remote(location, title, description):
+    blob = f"{location or ''} {title or ''}".lower()
+    desc = (description or "")[:4000].lower()
+    restriction = re.search(
+        r"[^.\n]{0,160}\b(?:must be based|must be located|must reside|eligible to work|"
+        r"work authori[sz]ation|authori[sz]ed to work|visa sponsorship|citizens? of|"
+        r"national of|based in|remote within|remote (?:in|for|from)|only [A-Z][a-z]+ based)\b[^.\n]{0,160}",
+        description or "", re.I)
+    eligibility = clean(restriction.group(0))[:260] if restriction else ""
+    if "hybrid" in blob or re.search(r"\bhybrid (?:work|working|role|position|model)\b", desc):
+        return "hybrid", eligibility
+    remote_in_desc = bool(re.search(
+        r"\b(?:fully remote|remote (?:work|position|role|first|based|friendly|opportunity|team)|"
+        r"work (?:from home|remotely)|home[- ]based|telework|telecommute|"
+        r"distributed (?:team|workforce))\b", desc))
+    if re.search(r"\bremote\b|work from home|telework|telecommute", blob) or remote_in_desc:
+        return "remote", eligibility
+    if re.search(r"\b(onsite|on-site|in office|in-person)\b", blob):
+        return "onsite", eligibility
+    return "unknown", eligibility
+
+
+def location_category(rec):
+    """Separate physical location from remote eligibility; Malawi is the priority."""
+    loc = f"{rec.get('location','')} {rec.get('job_title','')}".lower()
+    desc = (rec.get("description") or "")[:4000].lower()
+    elig = f"{rec.get('remote_eligibility','')} {desc}".lower()
+    if re.search(r"\bmalawi\b|lilongwe|blantyre|mzuzu", loc):
+        return "malawi_based", 10
+    if (rec.get("remote_status") or "").lower() == "remote":
+        allowed = re.search(r"\bmalawi|africa|sadc|southern africa|worldwide|global|"
+                            r"anywhere|any country|international\b", elig)
+        foreign_only = re.search(
+            r"(?:restricted to|only (?:residents|citizens|candidates)|must be based in|"
+            r"must reside in|authori[sz]ed to work in)\s+(?:the\s+)?"
+            r"(?:united states|usa|uk|canada|australia|south africa|zimbabwe|zambia|"
+            r"botswana|tanzania|mozambique|namibia|europe|germany|france|netherlands)", elig)
+        if foreign_only and not re.search(r"\bmalawi\b", str(foreign_only.group(0)).lower()):
+            return "remote_foreign_restricted", 2
+        if allowed:
+            return "remote_malawi_eligible", 9
+        return "remote_eligibility_unknown", 5
+    return "foreign_onsite_or_unknown", 2
+
+
+def detect_employment(text):
+    t = (text or "").lower()
+    for label, pat in [("Full-time", r"full[- ]time|permanent"), ("Fixed-term", r"fixed[- ]term"),
+                       ("Consultancy", r"consultanc|consultant"), ("Contract", r"\bcontract\b"),
+                       ("Project-based", r"project[- ]based"), ("Internship", r"internship|\bintern\b"),
+                       ("Part-time", r"part[- ]time")]:
+        if re.search(pat, t):
+            return label
+    return "unknown"
+
+
+def detect_salary(text):
+    m = re.search(r"(?:USD|US\$|\$|MWK|ZAR|EUR|£)\s?\d[\d,]*(?:\.\d+)?", text or "")
+    if not m:
+        return "", ""
+    token = m.group(0)
+    cur = next((c for c in ["USD", "MWK", "ZAR", "EUR", "£", "$"] if c in token), "")
+    return clean(token), ("USD" if cur in ("$", "USD") else cur or "unknown")
+
+
+def new_record():
+    r = {k: "unknown" for k in FIELDS}
+    r["duplicate_sources"] = ""
+    r["search_unit"] = CURRENT_UNIT.get("id", "unknown")
+    r["units_seen"] = r["search_unit"]
+    return r
+
+
+def make_id(prefix, source_id, url):
+    """Stable identity: board namespace + source vacancy ID when available.
+
+    The URL is only a fallback for boards that expose no stable source ID, so
+    a changed URL slug cannot create a second vacancy or replace the original.
+    Prefixes keep IDs from different boards in separate namespaces.
+    """
+    if source_id:
+        return f"{prefix}-{source_id}"
+    return f"{prefix}-{hashlib.sha1((url or '').encode('utf-8')).hexdigest()[:10]}"
+
+
+def mark_duplicate(by_url, canon, board, meta, prev=None):
+    """Record a repeat sighting; ``prev`` lets identity come from the source ID."""
+    prev = prev or by_url.get(canon)
+    if not prev:
+        return
+    meta["duplicates"] += 1
+    prev["last_seen"] = TODAY
+    if is_excluded(prev) and prev.get("status") != "excluded":
+        prev["status"] = "excluded"
+        meta["excluded"] += 1
+    srcs = [s for s in prev.get("duplicate_sources", "").split(";") if s]
+    if board not in srcs and board != prev.get("source_board"):
+        srcs.append(board)
+    prev["duplicate_sources"] = ";".join(srcs)
+    # A repost may use another URL slug; map it to the same stored vacancy so
+    # later sightings of that URL are recognised as duplicates too.
+    by_url[canon] = prev
+
+
+def has_value(value):
+    return value not in (None, "", "unknown")
+
+
+def evidence_len(value):
+    return len(value) if has_value(value) else 0
+
+
+def merge_existing(prev, rec):
+    """Merge a sighting into a stored vacancy without downgrading its evidence.
+
+    Identity comes from the stored record. A complete description is never
+    replaced by a missing, empty or shorter one, and an incoming
+    ``pending_detail`` sighting cannot demote a complete record.
+    """
+    rec["job_id"] = prev["job_id"]
+    prev_desc = prev.get("description")
+    incoming_desc = rec.get("description")
+    if evidence_len(prev_desc) > 0 and evidence_len(incoming_desc) <= evidence_len(prev_desc):
+        rec["description"] = prev_desc
+        if rec.get("status") == "pending_detail":
+            rec["status"] = prev.get("status", "active")
+    for field in ("job_title", "company", "location", "remote_status",
+                  "remote_eligibility", "employment_type", "date_posted",
+                  "closing_date", "salary", "currency", "requirements",
+                  "qualifications", "search_keyword", "search_location"):
+        if not has_value(rec.get(field)) and has_value(prev.get(field)):
+            rec[field] = prev[field]
+    for field in ("source_url", "canonical_url"):
+        if has_value(prev.get(field)):
+            rec[field] = prev[field]
+    for field in SCORE_FIELDS:
+        rec[field] = prev.get(field, rec[field])
+    rec["date_discovered"] = prev.get("date_discovered", rec["date_discovered"])
+    srcs = [s for s in prev.get("duplicate_sources", "").split(";") if s]
+    if rec["source_board"] not in srcs and rec["source_board"] != prev.get("source_board"):
+        srcs.append(rec["source_board"])
+    rec["duplicate_sources"] = ";".join(srcs)
+    return rec
+
+
+def is_excluded(rec):
+    """Narrow hard exclusions only; never filter on description text or score.
+
+    Level, non-IT-architect and acronym-noise terms stay hard exclusions. Broad
+    clinical titles are excluded only when the title is actually a clinical
+    role, not a senior health-systems/informatics leadership role that merely
+    mentions clinical terminology.
+    """
+    title = (rec.get("job_title") or "").lower()
+    senior_context = bool(re.search(
+        r"\b(?:chief|head of|director|principal|lead|vp|vice president|manager|"
+        r"architect|advisor|adviser|consultant|specialist|engineer|technology|"
+        r"digital|data|information systems|informatics|health systems)\b", title))
+    for group, terms in NEGATIVE_GROUPS.items():
+        if not any(present(t, title) for t in terms):
+            continue
+        if group == "clinical_noise" and senior_context:
+            continue
+        return True
+    return False
+
+
+def classify_catalogue_unit(rec):
+    """Derive a search unit from real vacancy text for boards without a filter."""
+    loc = f"{rec.get('location','')} {rec.get('job_title','')}".lower()
+    elig = f"{rec.get('remote_eligibility','')} {rec.get('description','')[:2000]}".lower()
+    if rec.get("remote_status") == "remote":
+        if re.search(r"malawi|africa|sadc|southern africa|global|worldwide|anywhere|international", elig):
+            return "remote"
+        return "remote_any"
+    if rec.get("remote_status") == "hybrid" or "hybrid" in loc:
+        return "hybrid_malawi" if "malawi" in loc else "remote_any"
+    if "lilongwe" in loc:
+        return "lilongwe"
+    if "blantyre" in loc:
+        return "blantyre"
+    return "unknown"
+
+
+def add_record(records, by_id, by_url, rec, meta):
+    key = norm_url(rec["canonical_url"]) or rec["source_url"]
+    if rec.get("search_keyword") not in (None, "", "unknown"):
+        rec["search_location"] = rec["search_keyword"]
+        rec["search_keyword"] = "unknown"
+    rec["search_unit"] = CURRENT_UNIT.get("id", "unknown")
+    if CURRENT_UNIT.get("catalogue"):
+        rec["search_unit"] = classify_catalogue_unit(rec)
+    rec["units_seen"] = rec["search_unit"]
+    # Source identity first: a new URL slug for a known source ID is the same
+    # vacancy. URL matching stays as the fallback for records without an ID.
+    prev = by_id.get(rec["job_id"]) or by_url.get(key)
+    if is_excluded(rec):
+        if prev:
+            prev["status"] = "excluded"
+        meta["excluded"] += 1
+        return False
+    if prev:
+        seen = [s for s in str(prev.get("units_seen") or "").split(";") if s]
+        for unit_id in str(rec.get("units_seen") or "").split(";"):
+            if unit_id and unit_id not in seen:
+                seen.append(unit_id)
+        prev["units_seen"] = ";".join(seen)
+        merged = merge_existing(prev, rec)
+        if rec["source_board"] not in str(prev.get("duplicate_sources", "")).split(";") \
+                and rec["source_board"] != prev.get("source_board"):
+            meta["duplicates"] += 1
+        original_key = norm_url(prev.get("canonical_url")) or prev.get("source_url")
+        rec = merged
+        records[rec["job_id"]] = rec
+        by_id[rec["job_id"]] = rec
+        by_url[key] = rec
+        if original_key and original_key != key:
+            by_url[original_key] = rec
+        return False
+    records[rec["job_id"]] = rec
+    by_id[rec["job_id"]] = rec
+    by_url[key] = rec
+    return True
+
+
+# ---------------------------------------------------------------- scoring
+
+@lru_cache(maxsize=8192)
+def _term_pattern(variant):
+    return re.compile(r"(?<![a-z0-9])" + re.escape(variant) + r"(?:s)?(?![a-z0-9])")
+
+
+def present(term, text):
+    """Whole-term check with profile synonyms (e.g. adviser/advisor, programme/program)."""
+    if not text:
+        return False
+    for variant in [term] + SYNONYMS.get(term.lower(), []):
+        v = variant.lower()
+        # Cheap substring pre-check avoids compiling/running a regex for the
+        # hundreds of vocabulary terms absent from a given description.
+        if v in text and _term_pattern(v).search(text):
+            return True
+    return False
+
+
+def matched(vocab, job_text, resume_text):
+    return [t for t in vocab if present(t, job_text) and present(t, resume_text)]
+
+
+def mandatory_sentences(desc):
+    parts = re.split(r"\b(?:requirements|qualifications|required skills|what you.ll bring|who you are|minimum qualifications)\b", desc, flags=re.I)
+    body = parts[1] if len(parts) > 1 else desc
+    return [s.strip()[:220] for s in re.split(r"(?<=[.!?])\s+|\n+", body)
+            if re.search(r"\bmust\b|\brequired\b|\bminimum\b|\bat least\b|\bessential\b", s, re.I)]
+
+
+def location_score(rec):
+    cat, points = location_category(rec)
+    notes = {
+        "malawi_based": "Malawi-based (primary location priority)",
+        "remote_malawi_eligible": "Remote with Malawi/Africa/global eligibility evidence",
+        "remote_eligibility_unknown": "Remote but country eligibility not confirmed — flagged unknown",
+        "remote_foreign_restricted": "Remote restricted to another country — not eligible from Malawi",
+        "foreign_onsite_or_unknown": "Foreign onsite/hybrid or unknown location — not prioritised",
+    }
+    seen = {s for s in str(rec.get("units_seen") or "").split(";") if s}
+    if ("remote_any" in seen or
+            (not CURRENT_UNIT.get("eligibility_filter", True)
+             and CURRENT_UNIT.get("workplace") == "remote")) \
+            and rec.get("remote_status") == "remote":
+        return 10, "Remote unit open to any location (no Malawi eligibility filter)"
+    if cat == "foreign_onsite_or_unknown" and re.search(
+            r"washington|district of columbia|\busa\b|united states|\bdc\b",
+            (rec.get("location") or "").lower()):
+        return 5, "United States (existing preference; U.S. Permanent Resident on resume)"
+    return points, notes[cat]
+
+
+def band_for_score(total: int) -> str:
+    """Map a 0-100 discovery score to its reporting band."""
+    if total >= 90:
+        return "strong"
+    if total >= 70:
+        return "review"
+    if total >= 50:
+        return "fair"
+    return "poor"
+
+
+def score_record(row, resume_text):
+    desc = (row.get("description") or "").strip()
+    if len(desc) < 200:
+        row.update({
+            "match_score": "unknown",
+            "match_summary": "Not scored: description too short to evaluate honestly.",
+            "matched_qualifications": "unknown", "missing_requirements": "unknown",
+            "recommendation": "unknown", "match_band": "poor",
+        })
+        return
+    text = f"{row.get('job_title','')} {desc} {row.get('requirements','')}".lower()
+    vocab = {**TECH, **EXTRA_TECH}
+    tech_hits = matched(vocab, text, resume_text)
+    tech = min(30, sum(vocab[t] for t in tech_hits))
+    head = f"{row.get('job_title','')} {desc}".lower()
+    senior = [t for t in SENIORITY if present(t, head) and present(t, resume_text)]
+    exp = min(20, sum(SENIORITY[t] for t in senior))
+    years = re.search(r"(\d{1,2})\+?\s*years", desc, re.I)
+    if years and int(years.group(1)) <= 20 and "20+ years" in resume_text:
+        exp = min(20, exp + 3)
+    resp = min(20, len(matched(RESPONSIBILITY, text, resume_text)) * 2)
+    domain_hits = matched(DOMAIN, text, resume_text)
+    domain = min(10, len(domain_hits) * 2)
+    # Education is heuristic recognition, not a gate. An unlisted or unheld
+    # credential is reported as unverified below; it never zeroes the score.
+    needs_credential = bool(re.search(
+        r"\b(?:bachelor|master|msc|m\.s|bsc|ba|mba|mph|mpa|phd|doctorate|degree|"
+        r"diploma|certificate|certification|professional qualification)\b", text, re.I))
+    edu_hits = [t for t in DEGREE_TERMS if present(t, text) and present(t, resume_text)]
+    edu = 6 if needs_credential else 4
+    if edu_hits:
+        edu = min(10, edu + 3)
+    edu_gap = None
+    if re.search(r"\b(?:phd|doctorate|doctor of philosophy)\b[^.]{0,80}"
+                 r"\b(?:required|must|minimum|essential)\b", text, re.I) and not any(
+            present(t, resume_text) for t in ("phd", "doctorate", "doctor of philosophy")):
+        edu_gap = "unverified credential: doctoral requirement not evidenced in resume"
+    loc, loc_note = location_score(row)
+    total = tech + exp + resp + domain + edu + loc
+
+    gaps = [edu_gap] if edu_gap else []
+    for s in mandatory_sentences(desc):
+        sl = s.lower()
+        for t in GAP_VOCAB:
+            if present(t, sl) and not present(t, resume_text):
+                label = ("unverified credential/eligibility" if t in CREDENTIAL_GAP_TERMS
+                         else "unverified term")
+                gap = f"{label}: {t}"
+                if gap not in gaps:
+                    gaps.append(gap)
+        # Only surface a sentence when it carries an unfamiliar acronym/proper
+        # noun. Different wording alone is not treated as a gap.
+        unknown_acronyms = [a for a in re.findall(r"\b[A-Z]{2,}[A-Z0-9]*\b", s)
+                            if not present(a.lower(), resume_text)]
+        if unknown_acronyms and len(s) > 45:
+            gap = "unverified requirement: " + s[:110]
+            if gap not in gaps:
+                gaps.append(gap)
+    gaps = gaps[:8]
+    summary = (
+        f"Technical {tech}/30; Experience/seniority {exp}/20; Responsibilities {resp}/20; "
+        f"Domain {domain}/10; Education {edu}/10; Location/compatibility {loc}/10 ({loc_note}). "
+        f"Resume evidence: {', '.join(tech_hits[:12]) or 'none verified'}"
+        + (f"; seniority: {', '.join(senior[:5])}" if senior else "")
+        + (f"; domains: {', '.join(domain_hits[:6])}" if domain_hits else "")
+        + ". " + (f"Gaps/unverified: {'; '.join(gaps)}. " if gaps else "")
+        + "Transparent evidence-based score, not an official ATS score."
+    )
+    band = band_for_score(total)
+    row.update({
+        "match_score": str(total), "match_summary": summary,
+        "matched_qualifications": "; ".join((tech_hits + senior + domain_hits)[:20]) or "none verified",
+        "missing_requirements": "; ".join(gaps) if gaps else "none identified",
+        "recommendation": {"strong": "Strong Match - Pursue", "review": "Review",
+                           "fair": "Fair Match", "poor": "Poor Fit"}[band],
+        "match_band": band,
+        "document_status": "draft_not_generated",
+    })
+
+
+def score_all(records, resume_text):
+    """Rescore every stored vacancy on each normal run.
+
+    Previously only unscored rows were evaluated, so vocabulary changes never
+    reached existing records. Scoring is deterministic and does not alter job
+    identity, URL, description or discovery history.
+    """
+    for r in records.values():
+        if r.get("status") == "excluded":
+            r["recommendation"] = "Excluded - Profile Filter"
+            r["match_band"] = "poor"
+            continue
+        score_record(r, resume_text)
+
+
+# ---------------------------------------------------------------- board budgets and controls
+
+def board_budget(cfg, name):
+    """Merge global fallback limits with this board's independent budget."""
+    fallback = dict(cfg.get("limits", {}))
+    default_searches = 15
+    pages = int(fallback.get("max_pages_per_query", 2))
+    budget = {
+        "max_searches": default_searches,
+        "max_pages_per_search": pages,
+        "max_listings": 0,
+        "max_details": int(fallback.get("max_details_per_board", 40)),
+        "delay_seconds": float(fallback.get("delay_seconds", 1.5)),
+        "timeout_seconds": int(fallback.get("timeout_seconds", 35)),
+        "retries": 0, "backoff_seconds": 0, "priority": 3,
+        "restriction_signals": [],
+    }
+    for b in cfg.get("boards", []):
+        if b.get("name") == name:
+            budget.update({k: v for k, v in (b.get("budget") or {}).items()})
+            break
+    if not budget.get("max_listings"):
+        budget["max_listings"] = (int(budget["max_searches"]) *
+                                  int(budget["max_pages_per_search"]) * 50)
+    return budget
+
+
+def new_board_stats(budget, generated, scheduled):
+    return {
+        "generated": generated, "scheduled": scheduled, "executed": 0, "skipped": 0,
+        "skip_reasons": {}, "pages": 0, "listings": 0, "duplicates": 0,
+        "details": 0, "pending": 0, "hydrated": 0, "errors": 0, "backoffs": 0,
+        "restriction_stops": 0, "stopped_by_budget": False, "units": [], "locations": [],
+        "priority": budget.get("priority", 3),
+        "time_budget_seconds": float(budget.get("time_budget_seconds") or 0),
+    }
+
+
+def note_skip(stats, reason):
+    stats["skipped"] += 1
+    stats["skip_reasons"][reason] = stats["skip_reasons"].get(reason, 0) + 1
+
+
+def restriction_signal(page, budget):
+    """Detect restriction text without attempting to evade it."""
+    signals = [s.lower() for s in budget.get("restriction_signals", [])]
+    if not signals:
+        return ""
+    try:
+        body = (page.content() or "")[:20000].lower()
+        url = (page.url or "").lower()
+    except Exception:
+        return ""
+    for s in signals:
+        if s.startswith("http "):
+            continue
+        if s in body or s in url:
+            return s
+    return ""
+
+
+def response_restriction(resp, budget):
+    code = getattr(resp, "status", 0) or 0
+    if code in (429, 999):
+        return f"http {code}"
+    signals = [s.lower() for s in budget.get("restriction_signals", [])]
+    if code in (401, 403) and any(s in signals for s in (
+            f"http {code}", "access denied", "authentication required")):
+        return f"http {code}"
+    return ""
+
+
+def backoff(budget, stats):
+    secs = float(budget.get("backoff_seconds") or 0)
+    if secs > 0:
+        time.sleep(secs)
+        stats["backoffs"] += 1
+
+
+def budget_left(deadline, stats):
+    """Overall/per-board runtime guard; no request is started past the deadline."""
+    if deadline and time.monotonic() >= deadline:
+        stats["stopped_by_budget"] = True
+        return False
+    return True
+
+
+def linkedin_locations(cfg):
+    """Ordered location library derived from the configured search units."""
+    out, seen = [], set()
+    for unit in cfg.get("search_units", []):
+        loc = unit.get("location", "")
+        key = norm_phrase(loc)
+        if loc and key and key not in seen:
+            seen.add(key)
+            out.append(loc)
+    return out or ["Malawi"]
+
+
+def rank_cards(cards, keyword):
+    """Prefer listings with a posting date and a title matching the search term."""
+    tokens = set(re.findall(r"[a-z0-9]{3,}", keyword.lower()))
+    return sorted(cards or [], key=lambda c: (
+        bool(c.get("posted")),
+        sum(1 for t in tokens if t in (c.get("title") or "").lower()),
+    ), reverse=True)
+
+
+def dedup_cards(cards):
+    seen, out = set(), []
+    for c in cards or []:
+        canon = norm_url(c.get("href") or "")
+        if not canon or canon in seen:
+            continue
+        seen.add(canon)
+        out.append(c)
+    return out
+
+
+def store_listing(records, by_id, by_url, rec, meta, stats):
+    """Retain genuine listing metadata when no detail page can be fetched yet."""
+    rec["status"] = "pending_detail"
+    rec["date_discovered"] = rec["last_seen"] = TODAY
+    if add_record(records, by_id, by_url, rec, meta):
+        stats["pending"] += 1
+        return True
+    return False
+
+
+def finish_board(meta, board, stats, errors, summary, dupes_before):
+    stats["duplicates"] = meta["duplicates"] - dupes_before
+    stats["units"] = sorted(set(stats["units"]))
+    stats["locations"] = sorted(set(stats["locations"]))
+    meta["board_stats"][board] = stats
+    meta["errors"][board] = errors
+    meta["boards"][board] = summary
+
+
+def linkedin_listing_rec(card, keyword, location, canon):
+    m = re.search(r"(\d{8,})", canon)
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("linkedin", m.group(1) if m else "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": "unknown", "location": "unknown",
+        "source_board": "LinkedIn Jobs", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": "unknown",
+        "search_keyword": keyword, "search_location": location,
+    })
+    return rec
+
+
+def reliefweb_listing_rec(card, keyword, location, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("reliefweb", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "ReliefWeb Jobs", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": clean(card.get("posted")),
+        "closing_date": clean(card.get("closing")), "search_keyword": keyword,
+        "search_location": f"{location} (keyword-only endpoint)",
+    })
+    return rec
+
+
+def jobsearchmalawi_listing_rec(card, keyword, canon):
+    """Genuine listing-page evidence for a Job Search Malawi vacancy."""
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("jsmw", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "Job Search Malawi", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": clean(card.get("posted")) or "unknown",
+        "employment_type": clean(card.get("type")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def careersmw_listing_rec(card, keyword, canon):
+    """Genuine listing-page evidence for a Careers Malawi vacancy."""
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("cmw", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "Careers Malawi", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": clean(card.get("posted"))[:10] or "unknown",
+        "closing_date": clean(card.get("closing")),
+        "employment_type": clean(card.get("type")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def aganyu_rec(item, keyword, canon):
+    """Aganyu's public API returns full descriptions in the listing payload."""
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("aganyu", clean(item.get("id")), canon),
+        "job_title": clean(item.get("title")) or "unknown",
+        "company": clean(item.get("display_company_name")) or "unknown",
+        "location": clean(item.get("location")) or "unknown",
+        "source_board": "Aganyu", "source_url": canon, "canonical_url": canon,
+        "date_posted": clean(item.get("createdAt"))[:10] or "unknown",
+        "closing_date": clean(item.get("deadline"))[:10] or "unknown",
+        "employment_type": clean(item.get("type")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def careerad_listing_rec(card, keyword, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("careerad", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "CareerAd Malawi", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": clean(card.get("posted")) or "unknown",
+        "closing_date": clean(card.get("closing")),
+        "employment_type": clean(card.get("type")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def mthandizi_listing_rec(card, keyword, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("mthandizi", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "Mthandizi", "source_url": card["href"],
+        "canonical_url": canon, "closing_date": clean(card.get("closing")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def malawijobs_listing_rec(card, keyword, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("malawijobs", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "Malawi Jobs", "source_url": card["href"],
+        "canonical_url": canon, "date_posted": clean(card.get("posted"))[:10] or "unknown",
+        "closing_date": clean(card.get("closing")),
+        "employment_type": clean(card.get("type")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def malawi24_listing_rec(card, keyword, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("malawi24", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "Malawi24 Marketplace", "source_url": card["href"],
+        "canonical_url": canon, "closing_date": clean(card.get("closing")),
+        "search_keyword": keyword, "search_location": "(keyword-only endpoint)",
+    })
+    return rec
+
+
+def careernova_listing_rec(card, keyword, canon):
+    rec = new_record()
+    rec.update({
+        "job_id": make_id("careernova", card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": "CareerNova", "source_url": card["href"],
+        "canonical_url": canon, "search_keyword": keyword,
+        "search_location": "(catalogue endpoint)",
+    })
+    return rec
+
+
+def catalogue_listing_rec(card, keyword, canon, board, prefix, location):
+    """Genuine listing-page evidence for a public HTML catalogue board."""
+    rec = new_record()
+    rec.update({
+        "job_id": make_id(prefix, card.get("id") or "", canon),
+        "job_title": clean(card.get("title")) or "unknown",
+        "company": clean(card.get("company")) or "unknown",
+        "location": clean(card.get("location")) or "unknown",
+        "source_board": board,
+        "source_url": card["href"],
+        "canonical_url": canon,
+        "date_posted": clean(card.get("posted"))[:10] or "unknown",
+        "closing_date": clean(card.get("closing")),
+        "employment_type": clean(card.get("type")),
+        "search_keyword": keyword,
+        "search_location": location,
+    })
+    return rec
+
+
+def search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
+                          stats, spec, deadline=None):
+    """One-page catalogue adapter shared by verified public HTML job boards.
+
+    Each board supplies its URL, card selector, card/detail extraction JavaScript,
+    board name and ID prefix. This keeps the record, dedupe, budget and scoring
+    path identical to the existing catalogue adapters without a new framework.
+    """
+    board = spec["board"]
+    prefix = spec["prefix"]
+    location = spec.get("location", "(catalogue endpoint)")
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    for idx, q in enumerate(queries):
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if idx:
+            note_skip(stats, "board has no unit URL; first unit only")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        keyword = q.get("label", "")
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        url = spec["url"](q) if callable(spec["url"]) else spec["url"]
+        try:
+            resp = page.goto(url, timeout=int(budget["timeout_seconds"]) * 1000,
+                             wait_until="load")
+            signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+            if signal:
+                errors.append(f"restriction signal {signal}: board stopped")
+                stats["restriction_stops"] += 1
+                backoff(budget, stats)
+                stopped = True
+            else:
+                stats["pages"] += 1
+                try:
+                    page.wait_for_selector(spec["card_selector"], timeout=12000)
+                except Exception:
+                    note_skip(stats, "no listing cards rendered")
+                cards = page.locator(spec["card_selector"]).evaluate_all(spec["card_js"])
+                cards = dedup_cards(cards)[:int(budget["max_listings"])]
+                stats["listings"] += len(cards)
+                for c in rank_cards(cards, keyword):
+                    if stopped or not budget_left(deadline, stats):
+                        note_skip(stats, "runtime budget reached")
+                        break
+                    canon = norm_url(c.get("canonical") or c["href"])
+                    if not canon:
+                        note_skip(stats, "missing listing URL")
+                        continue
+                    existing = by_id.get(make_id(prefix, c.get("id") or "", canon)) \
+                        or by_url.get(canon)
+                    if existing and existing.get("status") != "pending_detail":
+                        mark_duplicate(by_url, canon, board, meta, existing)
+                        note_skip(stats, "known listing")
+                        continue
+                    if stats["details"] >= int(budget["max_details"]):
+                        if not existing:
+                            store_listing(records, by_id, by_url,
+                                          catalogue_listing_rec(c, keyword, canon, board,
+                                                                prefix, location), meta, stats)
+                        note_skip(stats, "detail budget reached")
+                        continue
+                    try:
+                        dresp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                          wait_until="load")
+                        dsignal = response_restriction(dresp, budget) \
+                            or restriction_signal(page, budget)
+                        if dsignal:
+                            errors.append(f"{canon[:80]}: restriction signal {dsignal}")
+                            stats["restriction_stops"] += 1
+                            backoff(budget, stats)
+                            stopped = True
+                            if not existing:
+                                store_listing(records, by_id, by_url,
+                                              catalogue_listing_rec(c, keyword, canon, board,
+                                                                    prefix, location), meta, stats)
+                            break
+                        d = page.evaluate(spec["detail_js"]) or {}
+                        desc = clean(d.get("desc") or "")
+                        if len(desc) < 200:
+                            note_skip(stats, "detail description too short")
+                            if not existing:
+                                store_listing(records, by_id, by_url,
+                                              catalogue_listing_rec(c, keyword, canon, board,
+                                                                    prefix, location), meta, stats)
+                            continue
+                        stats["details"] += 1
+                        rec = catalogue_listing_rec(c, keyword, canon, board, prefix, location)
+                        real_url = clean(d.get("canonical") or "")
+                        if real_url.startswith(("http://", "https://")):
+                            rec["canonical_url"] = norm_url(real_url)
+                        rec.update({
+                            "job_title": clean(d.get("title")) or rec["job_title"],
+                            "company": clean(d.get("company")) or rec["company"],
+                            "location": clean(d.get("location")) or rec["location"],
+                            "description": desc[:12000],
+                            "date_posted": clean(d.get("posted"))[:10] or rec["date_posted"],
+                            "closing_date": clean(d.get("closing")) or rec["closing_date"],
+                            "employment_type": detect_employment(
+                                clean(d.get("type")) + " " + desc[:3000]),
+                        })
+                        req = clean(d.get("requirements") or "")
+                        if not req:
+                            m = re.search(
+                                r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})",
+                                desc, re.I)
+                            req = clean(m.group(1)) if m else "unknown"
+                        rec["requirements"] = req[:2500] or "unknown"
+                        rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                        rec["remote_status"], rec["remote_eligibility"] = rs, el
+                        rec["salary"], rec["currency"] = detect_salary(desc)
+                        rec["status"] = "active"
+                        if existing:
+                            rec["job_id"] = existing["job_id"]
+                            add_record(records, by_id, by_url, rec, meta)
+                            stats["hydrated"] += 1
+                        elif add_record(records, by_id, by_url, rec, meta):
+                            new += 1
+                    except Exception as e:
+                        errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                        stats["errors"] += 1
+                        if not existing:
+                            store_listing(records, by_id, by_url,
+                                          catalogue_listing_rec(c, keyword, canon, board,
+                                                                prefix, location), meta, stats)
+                        if "CONNECTION" in str(e).upper() and "RESET" in str(e).upper():
+                            stopped = True
+                            stats["restriction_stops"] += 1
+                    time.sleep(float(budget["delay_seconds"]))
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+# ---------------------------------------------------------------- board searches
+
+def search_linkedin(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                    deadline=None):
+    board = "LinkedIn Jobs"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    # LinkedIn's URL takes keywords and location separately. The location comes
+    # directly from the configured search unit; no rotation is involved.
+    locations = linkedin_locations(cfg)
+    seen_cards = set()
+    for idx, q in enumerate(queries):
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        family_locs = q.get("locations") or locations
+        location = clean(q.get("location") or "") or (family_locs[0] if family_locs else "Malawi")
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {"keywords": "", "location": unit["location"]}
+                if pn:
+                    params["start"] = str(pn * 25)
+                resp = page.goto(
+                    "https://www.linkedin.com/jobs/search?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                page.wait_for_timeout(3000)
+                found = page.locator("a.base-card__full-link").evaluate_all("""els => {
+                  const out = [], seen = new Set();
+                  for (const a of els) {
+                    const href = a.href.split('?')[0];
+                    if (seen.has(href)) continue;
+                    seen.add(href);
+                    const card = a.closest('.base-card') || a.parentElement.parentElement;
+                    out.push({title: (a.innerText || '').trim(), href: a.href,
+                      card: (card && card.innerText || '').replace(/\\n+/g, ' | ')});
+                  }
+                  return out;
+                }""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                canon = norm_url(c["href"])
+                if canon in seen_cards:
+                    note_skip(stats, "listing already processed this run")
+                    continue
+                seen_cards.add(canon)
+                lm = re.search(r"(\d{8,})", canon)
+                existing = by_id.get(make_id("linkedin", lm.group(1) if lm else "", canon)) \
+                    or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      linkedin_listing_rec(c, keyword, location, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      linkedin_listing_rec(c, keyword, location, canon),
+                                      meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"].split("?")[0],
+                                     timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    page.wait_for_timeout(1800)
+                    d = page.evaluate("""() => {
+                      const t = s => { const e = document.querySelector(s); return e ? (e.innerText || '').trim() : ''; };
+                      let posted = '';
+                      const tm = document.querySelector('time[datetime]');
+                      if (tm) posted = tm.getAttribute('datetime') || '';
+                      if (!posted) for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+                        try { const j = JSON.parse(s.textContent); if (j.datePosted) posted = j.datePosted; } catch (e) {}
+                      }
+                      return {title: t('.top-card-layout__title') || t('h1'),
+                        company: t('.topcard__org-name-link') || t('.top-card-layout__entity-info a'),
+                        location: t('.topcard__flavor--bullet') || t('.top-card-layout__second-subline'),
+                        description: t('.show-more-less-html__markup') || t('.description__text') || t('main'),
+                        posted: posted, criteria: t('.job-criteria__texts') || t('.description__job-criteria')};
+                    }""")
+                    stats["details"] += 1
+                    desc = clean(d["description"])
+                    rec = linkedin_listing_rec(c, keyword, location, canon)
+                    rec.update({
+                        "job_title": clean(d["title"]) or clean(c["title"]) or "unknown",
+                        "company": clean(d["company"]) or "unknown",
+                        "location": clean(d["location"]) or "unknown",
+                        "description": desc[:12000],
+                        "date_posted": (d["posted"][:10] if d["posted"] else "unknown"),
+                        "employment_type": detect_employment(desc + " " + d["criteria"]),
+                    })
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    req = re.search(r"(?:Requirements|Required qualifications|Qualifications)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}/{location}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_reliefweb(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                     deadline=None):
+    board = "ReliefWeb Jobs"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {}
+                if pn:
+                    params["page"] = str(pn + 1)
+                qpage = ctx.new_page()
+                try:
+                    resp = qpage.goto(
+                        "https://reliefweb.int/jobs?" + urllib.parse.urlencode(params),
+                        timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(qpage, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    stats["pages"] += 1
+                    try:
+                        qpage.wait_for_selector("article.rw-river-article--job", timeout=12000)
+                    except Exception:
+                        pass
+                    qpage.wait_for_timeout(1000)
+                    found = qpage.locator("article.rw-river-article--job").evaluate_all("""els => els.map(a => {
+                      const t = s => { const e = a.querySelector(s); return e ? (e.innerText || '').trim() : ''; };
+                      const dt = label => { const d = [...a.querySelectorAll('dt')].find(x => x.className.includes(label));
+                        return d && d.nextElementSibling ? (d.nextElementSibling.innerText || '').trim() : ''; };
+                      const link = a.querySelector('h3 a');
+                      return {id: a.getAttribute('data-id') || '', title: t('h3'), href: link ? link.href : '',
+                        location: t('.rw-entity-country-slug__link'), company: dt('source'),
+                        posted: dt('posted'), closing: dt('closing-date')};
+                    })""")
+                    cards.extend(found)
+                    if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                        break
+                finally:
+                    qpage.close()
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("reliefweb", c.get("id") or "", canon)) \
+                    or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      reliefweb_listing_rec(c, keyword, location, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      reliefweb_listing_rec(c, keyword, location, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                dpage = ctx.new_page()
+                try:
+                    resp = dpage.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                      wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(dpage, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    dpage.wait_for_timeout(1000)
+                    desc = clean(dpage.evaluate("""() => {
+                      const b = document.querySelector('.rw-article__body, .rw-article-body, .rw-article-content');
+                      return (b || document.querySelector('main') || document.body).innerText;
+                    }"""))
+                    stats["details"] += 1
+                    rec = reliefweb_listing_rec(c, keyword, location, canon)
+                    rec["description"] = desc[:12000]
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["employment_type"] = detect_employment(desc)
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                finally:
+                    dpage.close()
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        meta["queries"].append({"board": board, "keyword": keyword,
+                                "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_un(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+              deadline=None):
+    board = "UN Careers"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    api = "https://careers.un.org/api/public/opening/jo/list/filteredV2/en"
+    try:
+        page.goto("https://careers.un.org/home?language=en",
+                  timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+    except Exception as e:
+        errors.append(f"session setup: {type(e).__name__}: {str(e)[:100]}")
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, items_seen = new, 0
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                payload = {"filterConfig": {},
+                           "pagination": {"page": pn, "itemPerPage": 20,
+                                          "sortBy": "startDate", "sortDirection": -1}}
+                resp = None
+                for attempt in range(int(budget.get("retries", 0)) + 1):
+                    resp = ctx.request.post(api, data=payload,
+                                            timeout=int(budget["timeout_seconds"]) * 1000)
+                    signal = response_restriction(resp, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    if resp.ok:
+                        break
+                    if 500 <= (resp.status or 0) < 600 and attempt < int(budget.get("retries", 0)):
+                        errors.append(f"API HTTP {resp.status}; retry {attempt + 1}")
+                        backoff(budget, stats)
+                        continue
+                    errors.append(f"API HTTP {resp.status}")
+                    stats["errors"] += 1
+                    break
+                if stopped or resp is None or not resp.ok:
+                    break
+                stats["pages"] += 1
+                items = resp.json().get("data", {}).get("list", [])
+                if not items:
+                    note_skip(stats, "no API results for keyword")
+                    break
+                for item in items:
+                    if items_seen >= int(budget["max_listings"]):
+                        note_skip(stats, "listing budget reached")
+                        break
+                    items_seen += 1
+                    jid = str(item.get("jobId", ""))
+                    canon = norm_url(f"https://careers.un.org/jobSearchDescription/{jid}?language=en")
+                    if not jid or not canon:
+                        note_skip(stats, "missing vacancy id or URL")
+                        continue
+                    existing = by_id.get(make_id("un", jid, canon)) or by_url.get(canon)
+                    if existing and existing.get("status") != "pending_detail":
+                        mark_duplicate(by_url, canon, board, meta, existing)
+                        note_skip(stats, "known listing")
+                        continue
+                    stations = item.get("dutyStation") or []
+                    location_text = ", ".join(s.get("description", "") for s in stations
+                                              if s.get("description")) or "unknown"
+                    desc = strip_html(item.get("jobDescription", ""))
+                    rec = new_record()
+                    rec.update({
+                        "job_id": make_id("un", jid, canon),
+                        "job_title": clean(item.get("postingTitle") or item.get("jobTitle") or "") or "unknown",
+                        "company": clean((item.get("dept") or {}).get("name") or "United Nations"),
+                        "location": location_text, "description": desc[:12000],
+                        "source_board": board, "source_url": canon, "canonical_url": canon,
+                        "date_posted": (item.get("startDate") or "")[:10] or "unknown",
+                        "closing_date": (item.get("endDate") or "")[:10] or "unknown",
+                        "employment_type": detect_employment(
+                            (item.get("recrttype") or {}).get("name", "") + " " + desc),
+                        "search_keyword": keyword,
+                        "search_location": location,
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills|Experience)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        rec["status"] = existing.get("status", "active")
+                    else:
+                        rec["status"] = "active"
+                    # The description is already in the API payload: there is no
+                    # detail request to budget, so never defer these listings.
+                    if rec["status"] == "pending_detail":
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    else:
+                        stats["details"] += 1
+                        if add_record(records, by_id, by_url, rec, meta):
+                            new += 1
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        stats["listings"] += items_seen
+        meta["queries"].append({"board": board, "keyword": keyword,
+                                "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": items_seen, "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} API listings, {new} new, {stats['details']} descriptions, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_jobsearchmalawi(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                           deadline=None):
+    board = "Job Search Malawi"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+
+    def stop_on_reset(exc):
+        """A connection reset is treated as throttling, not retried per query."""
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {"search_location": unit["location"]}
+                if pn:
+                    params["paged"] = str(pn + 1)
+                resp = page.goto(
+                    "https://jobsearchmalawi.com/?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                found = page.locator("li.job_listing").evaluate_all("""els => els.map(li => {
+                  const a = li.querySelector('a');
+                  const href = a ? a.href : '';
+                  const cm = (li.className || '').match(/post-(\\d+)/);
+                  const pm = href.match(/[?&]p=(\\d+)/);
+                  const tm = li.querySelector('time');
+                  return {id: cm ? cm[1] : (pm ? pm[1] : ''), href: href,
+                    title: (li.querySelector('h3')?.innerText || '').trim(),
+                    company: (li.querySelector('.company')?.innerText || '').trim(),
+                    location: (li.querySelector('.location')?.innerText || '').trim(),
+                    type: (li.querySelector('li.job-type')?.innerText || '').trim(),
+                    posted: tm ? (tm.getAttribute('datetime') || '') : ''};
+                })""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                if stopped:
+                    break
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("jsmw", c.get("id") or "", canon)) \
+                    or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      jobsearchmalawi_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                # Search results include old, often expired vacancies. Keep their
+                # genuine listing metadata but do not spend a detail request on
+                # them: the board throttles repeated page loads, and recency is
+                # a preference, not a reason to drop a vacancy.
+                stale = False
+                posted = clean(c.get("posted"))[:10]
+                if posted:
+                    try:
+                        stale = (datetime.now(timezone.utc).date()
+                                 - datetime.strptime(posted, "%Y-%m-%d").date()).days \
+                                > int(cfg.get("recency_days", 30))
+                    except ValueError:
+                        stale = False
+                if stale:
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      jobsearchmalawi_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "older listing: metadata retained, detail not fetched")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      jobsearchmalawi_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"].split("?")[0] if "/job/" in c["href"] else c["href"],
+                                     timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    d = page.evaluate("""() => {
+                      const t = s => { const e = document.querySelector(s); return e ? (e.innerText || '').trim() : ''; };
+                      const pm = (document.body.className || '').match(/postid-(\\d+)/);
+                      const tm = document.querySelector('time.entry-date');
+                      const desc = t('.job_description') || t('.single_job_listing') || '';
+                      const cm = desc.match(/closing date[^\\n.]{0,160}/i);
+                      return {id: pm ? pm[1] : '', title: t('h1'), description: desc,
+                        posted: tm ? (tm.getAttribute('datetime') || '') : '',
+                        closing: cm ? cm[0] : '',
+                        expired: /This listing has expired/i.test(document.body.innerText)};
+                    }""")
+                    if d["expired"]:
+                        note_skip(stats, "expired listing")
+                        continue
+                    stats["details"] += 1
+                    desc = clean(d["description"])
+                    rec = jobsearchmalawi_listing_rec(c, keyword, canon)
+                    if d["id"]:
+                        rec["job_id"] = make_id("jsmw", d["id"], canon)
+                    rec.update({
+                        "job_title": clean(d["title"]) or clean(c["title"]) or "unknown",
+                        "description": desc[:12000],
+                        "date_posted": (d["posted"][:10] if d["posted"]
+                                        else clean(c.get("posted"))) or "unknown",
+                        "closing_date": clean(d["closing"])[:160] or "unknown",
+                        "employment_type": detect_employment(desc + " " + c.get("type", "")),
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills|Required competencies)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                    stop_on_reset(e)
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        meta["queries"].append({"board": board, "keyword": keyword,
+                                "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_careersmw(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                     deadline=None):
+    board = "Careers Malawi"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+
+    def stop_on_reset(exc):
+        """A connection reset is treated as throttling, not retried per query."""
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {"search_location": unit["location"]}
+                if pn:
+                    params["offset"] = str(pn * 50)
+                resp = page.goto(
+                    "https://careersmw.com/?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                found = page.locator("article.cmw-cjm-job-card").evaluate_all("""els => els.map(a => {
+                  const href = a.querySelector('h3 a')?.href || '';
+                  const im = href.match(/\\/job\\/(\\d+)\\//);
+                  const meta = (a.querySelector('.cmw-cjm-meta')?.innerText || '').trim();
+                  const parts = meta.split('·').map(s => s.trim());
+                  return {id: im ? im[1] : '', href: href,
+                    title: (a.querySelector('h3')?.innerText || '').trim(),
+                    company: parts[0] || '', location: parts.slice(1).join(' · '),
+                    type: (a.querySelector('.cmw-cjm-job-type')?.innerText || '').trim(),
+                    posted: a.querySelector('time[datetime]')?.getAttribute('datetime') || '',
+                    closing: [...a.querySelectorAll('small')]
+                      .map(s => s.innerText.trim()).find(s => /expire/i.test(s)) || ''};
+                })""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                if stopped:
+                    break
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("cmw", c.get("id") or "", canon)) \
+                    or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      careersmw_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                # Search results also hold older vacancies. Retain their genuine
+                # metadata without spending a detail request on them.
+                stale = False
+                posted = clean(c.get("posted"))[:10]
+                if posted:
+                    try:
+                        stale = (datetime.now(timezone.utc).date()
+                                 - datetime.strptime(posted, "%Y-%m-%d").date()).days \
+                                > int(cfg.get("recency_days", 30))
+                    except ValueError:
+                        stale = False
+                if stale:
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      careersmw_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "older listing: metadata retained, detail not fetched")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      careersmw_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    d = page.evaluate("""() => {
+                      const t = s => { const e = document.querySelector(s); return e ? (e.innerText || '').trim() : ''; };
+                      const pm = (document.body.className || '').match(/postid-(\\d+)/);
+                      const desc = t('.job-description') || t('.entry-content') || '';
+                      const cm = desc.match(/(?:Listing expires|Expires)[^\\n]{0,120}/i);
+                      return {id: pm ? pm[1] : '', title: t('h1'), description: desc,
+                        posted: document.querySelector('time.cmw-cjm-posted')?.getAttribute('datetime') || '',
+                        closing: cm ? cm[0] : '',
+                        expired: /no longer available|listing has expired|listing has closed/i.test(document.body.innerText)};
+                    }""")
+                    if d["expired"]:
+                        note_skip(stats, "expired listing")
+                        continue
+                    stats["details"] += 1
+                    desc = clean(d["description"])
+                    rec = careersmw_listing_rec(c, keyword, canon)
+                    if d["id"]:
+                        rec["job_id"] = make_id("cmw", d["id"], canon)
+                    meta_line = desc.split("\n", 1)[0]
+                    if "·" in meta_line:
+                        parts = [s.strip() for s in meta_line.split("·")]
+                        rec["company"] = parts[0] or rec["company"]
+                        rec["location"] = " · ".join(parts[1:]) or rec["location"]
+                    rec.update({
+                        "job_title": clean(d["title"]) or clean(c["title"]) or "unknown",
+                        "description": desc[:12000],
+                        "date_posted": (d["posted"][:10] if d["posted"]
+                                        else clean(c.get("posted"))[:10]) or "unknown",
+                        "closing_date": clean(d["closing"])[:160] or clean(c.get("closing")) or "unknown",
+                        "employment_type": detect_employment(desc + " " + c.get("type", "")),
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                    stop_on_reset(e)
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        meta["queries"].append({"board": board, "keyword": keyword,
+                                "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_aganyu(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                  deadline=None):
+    board = "Aganyu"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    api = "https://aganyu.com/api/jobs"
+
+    def stop_on_reset(exc):
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, items_seen = new, 0
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {"page": pn + 1, "limit": 30}
+                resp = ctx.request.get(api + "?" + urllib.parse.urlencode(params),
+                                       timeout=int(budget["timeout_seconds"]) * 1000)
+                signal = response_restriction(resp, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                if not resp.ok:
+                    errors.append(f"API HTTP {resp.status}")
+                    stats["errors"] += 1
+                    break
+                stats["pages"] += 1
+                items = resp.json().get("jobs", [])
+                if not items:
+                    note_skip(stats, "no API results for keyword")
+                    break
+                for item in items:
+                    if items_seen >= int(budget["max_listings"]):
+                        note_skip(stats, "listing budget reached")
+                        break
+                    items_seen += 1
+                    jid = clean(item.get("id"))
+                    slug = clean(item.get("public_slug"))
+                    canon = norm_url(f"https://aganyu.com/jobs/{slug}" if slug
+                                     else f"https://aganyu.com/api/jobs/{jid}")
+                    if not canon or not jid:
+                        note_skip(stats, "missing vacancy id or URL")
+                        continue
+                    existing = by_id.get(make_id("aganyu", jid, canon)) or by_url.get(canon)
+                    if existing and existing.get("status") != "pending_detail":
+                        mark_duplicate(by_url, canon, board, meta, existing)
+                        note_skip(stats, "known listing")
+                        continue
+                    desc = strip_html(item.get("description") or "")
+                    rec = aganyu_rec(item, keyword, canon)
+                    rec["description"] = desc[:12000]
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills|Must-have skills)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    else:
+                        stats["details"] += 1
+                        if add_record(records, by_id, by_url, rec, meta):
+                            new += 1
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        stats["listings"] += items_seen
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": items_seen, "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} API listings, {new} new, {stats['details']} descriptions",
+                 dupes_before)
+
+
+def search_careerad(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                    deadline=None):
+    board = "CareerAd Malawi"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+
+    def stop_on_reset(exc):
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {}
+                if pn:
+                    params["page"] = str(pn + 1)
+                resp = page.goto(
+                    "https://www.careeradmw.com/jobs?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                found = page.locator('a[href*="/jobs/"]').evaluate_all("""els => els.filter(a => a.querySelector('h3')).map(a => {
+                  const spans = [...a.querySelectorAll('div.mt-2 span')].map(s => s.innerText.trim());
+                  const foot = [...a.querySelectorAll('div.mt-auto span')].map(s => s.innerText.trim());
+                  return {href: a.href, id: '', title: (a.querySelector('h3')?.innerText || '').trim(),
+                    company: (a.querySelector('p span')?.innerText || '').trim(),
+                    location: spans[0] || '', type: spans[1] || '',
+                    posted: foot[0] || '', closing: foot[1] || ''};
+                })""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                if stopped:
+                    break
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("careerad", "", canon)) or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      careerad_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      careerad_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    raw = page.evaluate("""() => [...document.querySelectorAll('script[type="application/ld+json"]')]
+                      .map(s => s.textContent).find(t => t && t.includes('JobPosting')) || ''""")
+                    if not raw:
+                        note_skip(stats, "expired listing or no JobPosting data")
+                        continue
+                    job = json.loads(raw)
+                    stats["details"] += 1
+                    desc = clean(job.get("description") or "")
+                    rec = careerad_listing_rec(c, keyword, canon)
+                    loc = ((job.get("jobLocation") or {}).get("address") or {})
+                    rec.update({
+                        "job_title": clean(job.get("title")) or clean(c["title"]) or "unknown",
+                        "company": clean((job.get("hiringOrganization") or {}).get("name")) or rec["company"],
+                        "location": clean(loc.get("addressLocality")) or rec["location"],
+                        "description": desc[:12000],
+                        "date_posted": (clean(job.get("datePosted"))[:10]
+                                        or clean(c.get("posted"))) or "unknown",
+                        "closing_date": (clean(job.get("validThrough"))[:10]
+                                         or clean(c.get("closing"))) or "unknown",
+                        "employment_type": detect_employment(clean(job.get("employmentType"))
+                                                             + " " + desc),
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills|Minimum Qualifications)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                    stop_on_reset(e)
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_mthandizi(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                     deadline=None):
+    board = "Mthandizi"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    # The jobs page is a curated catalogue with no keyword-search endpoint, so
+    # only the first scheduled query is used; the rest are recorded as skipped.
+    for idx, q in enumerate(queries):
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if idx:
+            note_skip(stats, "board has no keyword search; first query only")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            resp = page.goto("https://www.mthandizi.com/jobs",
+                             timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+            signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+            if signal:
+                errors.append(f"restriction signal {signal}: board stopped")
+                stats["restriction_stops"] += 1
+                backoff(budget, stats)
+                stopped = True
+            else:
+                stats["pages"] += 1
+                try:
+                    page.wait_for_selector("article h3", timeout=10000)
+                except Exception:
+                    note_skip(stats, "no listing cards rendered")
+                cards = page.locator("article").evaluate_all("""els => els.filter(a => a.querySelector('h3') && a.querySelector('a[href*="/browse/"]')).map(a => {
+                  const idm = (a.querySelector('a[href*="/browse/"]')?.href || '').match(/-([0-9a-f]{8})$/);
+                  const spans = [...a.querySelectorAll('span')].map(s => s.innerText.trim());
+                  return {id: idm ? idm[1] : '', href: a.querySelector('a[href*="/browse/"]').href,
+                    title: (a.querySelector('h3')?.innerText || '').trim(),
+                    location: spans.find(s => /^(Lilongwe|Blantyre|Mzuzu|Malawi|Salima|Zomba|Thyolo|Nsanje|Chikwawa|Chiradzulu|Mmbelwa|Chileka)/i.test(s)) || '',
+                    closing: spans.find(s => /\\d+d left/i.test(s)) || ''};
+                })""")
+                cards = dedup_cards(cards)[:int(budget["max_listings"])]
+                stats["listings"] += len(cards)
+                for c in rank_cards(cards, keyword):
+                    if stopped or not budget_left(deadline, stats):
+                        note_skip(stats, "runtime budget reached")
+                        break
+                    canon = norm_url(c["href"])
+                    if not canon:
+                        note_skip(stats, "missing listing URL")
+                        continue
+                    existing = by_id.get(make_id("mthandizi", c.get("id") or "", canon)) \
+                        or by_url.get(canon)
+                    if existing and existing.get("status") != "pending_detail":
+                        mark_duplicate(by_url, canon, board, meta, existing)
+                        note_skip(stats, "known listing")
+                        continue
+                    if stats["details"] >= int(budget["max_details"]):
+                        if not existing:
+                            store_listing(records, by_id, by_url,
+                                          mthandizi_listing_rec(c, keyword, canon), meta, stats)
+                        note_skip(stats, "detail budget reached")
+                        continue
+                    try:
+                        dresp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                          wait_until="load")
+                        d = page.evaluate("""() => {
+                          const sec = [...document.querySelectorAll('section')]
+                            .find(s => /Role overview/i.test(s.innerText || ''));
+                          return {text: sec ? sec.innerText.trim() : ''};
+                        }""")
+                        if not d["text"]:
+                            note_skip(stats, "expired listing or no description")
+                            continue
+                        stats["details"] += 1
+                        desc = clean(d["text"])
+                        rec = mthandizi_listing_rec(c, keyword, canon)
+                        closing = re.search(r"Deadline\\s*\\n+([^\\n]{3,80})", desc, re.I)
+                        posted = re.search(r"Posted\\s*\\n+([^\\n]{3,80})", desc, re.I)
+                        etype = re.search(r"Employment type\\s*\\n+([^\\n]{2,40})", desc, re.I)
+                        rec.update({
+                            "job_title": clean((page.title() or "").split(" | ")[0]) or rec["job_title"],
+                            "description": desc[:12000],
+                            "closing_date": clean(closing.group(1)) if closing else rec["closing_date"],
+                            "date_posted": clean(posted.group(1)) if posted else "unknown",
+                            "employment_type": detect_employment((etype.group(1) if etype else "")
+                                                                  + " " + desc),
+                        })
+                        req = re.search(r"(?:Key requirements|Requirements|Qualifications)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                        rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                        rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                        rec["remote_status"], rec["remote_eligibility"] = rs, el
+                        rec["salary"], rec["currency"] = detect_salary(desc)
+                        rec["status"] = "active"
+                        if existing:
+                            rec["job_id"] = existing["job_id"]
+                            add_record(records, by_id, by_url, rec, meta)
+                            stats["hydrated"] += 1
+                        elif add_record(records, by_id, by_url, rec, meta):
+                            new += 1
+                    except Exception as e:
+                        errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                        stats["errors"] += 1
+                        if "CONNECTION" in str(e).upper() and "RESET" in str(e).upper():
+                            stopped = True
+                            stats["restriction_stops"] += 1
+                    time.sleep(float(budget["delay_seconds"]))
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_malawijobs(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                      deadline=None):
+    board = "Malawi Jobs"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+
+    def stop_on_reset(exc):
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                params = {}
+                if pn:
+                    params["paged"] = str(pn + 1)
+                resp = page.goto(
+                    "https://www.malawi-jobs.com/?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                found = page.locator("article.js_result_row").evaluate_all("""els => els.filter(a => {
+                  const href = a.querySelector('.jobTitle h2 a')?.href || '';
+                  return href.includes('/jobs/') && /-\\d+\\/?$/.test(href);
+                }).map(a => {
+                  const link = a.querySelector('.jobTitle h2 a');
+                  const href = link ? link.href : '';
+                  const im = href.match(/-(\\d+)\\/?$/);
+                  const preview = (a.querySelector('.preview')?.innerText || '').trim();
+                  const cm = preview.match(/Company:\\s*([^\\n]+)/i);
+                  const xm = preview.match(/Expiry Date\\s*([^\\n]+)/i);
+                  const tm = preview.match(/Type\\s*([^\\n]+)/i);
+                  return {id: im ? im[1] : '', href: href,
+                    title: (link?.innerText || '').trim(),
+                    company: cm ? cm[1].trim() : '',
+                    location: (a.querySelector('.location a:last-child')?.innerText || '').trim(),
+                    type: tm ? tm[1].trim() : '',
+                    closing: xm ? xm[1].trim() : '',
+                    posted: a.querySelector('.postedDate time')?.getAttribute('datetime') || ''};
+                })""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                if stopped:
+                    break
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("malawijobs", c.get("id") or "", canon)) \
+                    or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      malawijobs_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                stale = False
+                posted = clean(c.get("posted"))[:10]
+                if posted:
+                    try:
+                        stale = (datetime.now(timezone.utc).date()
+                                 - datetime.strptime(posted, "%Y-%m-%d").date()).days \
+                                > int(cfg.get("recency_days", 30))
+                    except ValueError:
+                        stale = False
+                if stale:
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      malawijobs_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "older listing: metadata retained, detail not fetched")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      malawijobs_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    d = page.evaluate("""() => {
+                      const box = document.querySelector('.jobseek-job-description');
+                      const text = box ? box.innerText.trim() : '';
+                      return {text: text,
+                        expired: /listing has expired|no longer available|listing has closed/i.test(document.body.innerText)};
+                    }""")
+                    if not d["text"] or d["expired"]:
+                        note_skip(stats, "expired listing or no description")
+                        continue
+                    stats["details"] += 1
+                    desc = clean(d["text"])
+                    rec = malawijobs_listing_rec(c, keyword, canon)
+                    if c.get("id"):
+                        rec["job_id"] = make_id("malawijobs", c["id"], canon)
+                    body = desc.split("Overview", 1)[-1].strip() if "Overview" in desc else desc
+                    label = lambda name: (re.search(rf"{name}\s*([^\n]{{2,120}})", desc, re.I) or [None, ""])[1]
+                    head = desc.split("\n", 1)[0]
+                    company = clean(label("Company:")) or rec["company"]
+                    if not has_value(company) and "·" in head:
+                        company = clean(head.split("·")[0])
+                    closing = (clean(label("Expiry Date")) or clean(label("Listing expires"))
+                               or clean(c.get("closing")))
+                    rec.update({
+                        "job_title": clean((page.title() or "").split(" - ")[0]) or rec["job_title"],
+                        "company": company or "unknown",
+                        "description": body[:12000],
+                        "date_posted": (clean(c.get("posted"))[:10]
+                                        or clean(label("Posted on"))) or "unknown",
+                        "closing_date": closing or "unknown",
+                        "employment_type": detect_employment(desc + " " + c.get("type", "")),
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})", body, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                    stop_on_reset(e)
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_malawi24(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                    deadline=None):
+    board = "Malawi24 Marketplace"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    seen_cards = set()
+
+    def stop_on_reset(exc):
+        nonlocal stopped
+        text = str(exc).upper()
+        if "CONNECTION" in text and "RESET" in text:
+            errors.append("connection reset: board stopped (possible throttling)")
+            stats["restriction_stops"] += 1
+            backoff(budget, stats)
+            stopped = True
+
+    for q in queries:
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(keyword-only endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            for pn in range(int(budget["max_pages_per_search"])):
+                if not budget_left(deadline, stats):
+                    note_skip(stats, "runtime budget reached")
+                    break
+                # This site's robots.txt disallows the site-wide ?s= search.
+                # The marketplace filter endpoint uses ?q= and is allowed.
+                params = {"location": unit.get("unit_param", "")}
+                if pn:
+                    params["paged"] = str(pn + 1)
+                resp = page.goto(
+                    "https://malawi24.com/marketplace/jobs?" + urllib.parse.urlencode(params),
+                    timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+                signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                if signal:
+                    errors.append(f"restriction signal {signal}: board stopped")
+                    stats["restriction_stops"] += 1
+                    backoff(budget, stats)
+                    stopped = True
+                    break
+                stats["pages"] += 1
+                found = page.locator("li.m24mkt-card.m24mkt-card--job").evaluate_all("""els => els.map(a => ({
+                  href: a.querySelector('a.m24mkt-card-link')?.href || '',
+                  id: '',
+                  title: (a.querySelector('.m24mkt-card-title')?.innerText || '').trim(),
+                  company: (a.querySelector('.m24mkt-card-org')?.innerText || '').trim(),
+                  location: (a.querySelector('.m24mkt-card-location')?.innerText || '').trim(),
+                  closing: (a.querySelector('.m24mkt-card-expiry')?.innerText || '').trim()
+                }))""")
+                cards.extend(found)
+                if len(dedup_cards(cards)) >= int(budget["max_listings"]):
+                    break
+            if stopped:
+                continue
+            cards = dedup_cards(cards)[:int(budget["max_listings"])]
+            stats["listings"] += len(cards)
+            for c in rank_cards(cards, keyword):
+                if stopped:
+                    break
+                canon = norm_url(c["href"])
+                if not canon or canon in seen_cards:
+                    note_skip(stats, "listing already processed this run" if canon else "missing listing URL")
+                    continue
+                seen_cards.add(canon)
+                existing = by_id.get(make_id("malawi24", "", canon)) or by_url.get(canon)
+                if not budget_left(deadline, stats):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      malawi24_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "runtime budget reached")
+                    continue
+                if existing and existing.get("status") != "pending_detail":
+                    mark_duplicate(by_url, canon, board, meta, existing)
+                    note_skip(stats, "known listing")
+                    continue
+                if stats["details"] >= int(budget["max_details"]):
+                    if not existing:
+                        store_listing(records, by_id, by_url,
+                                      malawi24_listing_rec(c, keyword, canon), meta, stats)
+                    note_skip(stats, "detail budget reached")
+                    continue
+                try:
+                    resp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
+                                     wait_until="load")
+                    signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+                    if signal:
+                        errors.append(f"restriction signal {signal}: board stopped")
+                        stats["restriction_stops"] += 1
+                        backoff(budget, stats)
+                        stopped = True
+                        break
+                    raw = page.evaluate("""() => [...document.querySelectorAll('script[type="application/ld+json"]')]
+                      .map(s => s.textContent).find(t => t && t.includes('JobPosting')) || ''""")
+                    if not raw:
+                        note_skip(stats, "expired listing or no JobPosting data")
+                        continue
+                    job = json.loads(raw)
+                    pm = re.search(r"postid-(\d+)", page.evaluate("() => document.body.className") or "")
+                    stats["details"] += 1
+                    desc = clean(job.get("description") or "")
+                    rec = malawi24_listing_rec(c, keyword, canon)
+                    rec["job_id"] = make_id("malawi24", pm.group(1) if pm else "", canon)
+                    loc = ((job.get("jobLocation") or {}).get("address") or {})
+                    rec.update({
+                        "job_title": clean(job.get("title")) or clean(c["title"]) or "unknown",
+                        "company": clean((job.get("hiringOrganization") or {}).get("name")) or rec["company"],
+                        "location": clean(loc.get("addressLocality")) or rec["location"],
+                        "description": desc[:12000],
+                        "date_posted": clean(job.get("datePosted"))[:10] or "unknown",
+                        "closing_date": clean(job.get("validThrough"))[:10] or clean(c["closing"]) or "unknown",
+                        "employment_type": detect_employment(clean(job.get("employmentType")) + " " + desc),
+                    })
+                    req = re.search(r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                    rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                    rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                    rec["remote_status"], rec["remote_eligibility"] = rs, el
+                    rec["salary"], rec["currency"] = detect_salary(desc)
+                    rec["status"] = "active"
+                    if existing:
+                        rec["job_id"] = existing["job_id"]
+                        add_record(records, by_id, by_url, rec, meta)
+                        stats["hydrated"] += 1
+                    elif add_record(records, by_id, by_url, rec, meta):
+                        new += 1
+                except Exception as e:
+                    errors.append(f"{canon[:80]}: {type(e).__name__}: {str(e)[:100]}")
+                    stats["errors"] += 1
+                    stop_on_reset(e)
+                time.sleep(float(budget["delay_seconds"]))
+            if stopped:
+                continue
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+            stop_on_reset(e)
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} listings, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+
+def search_careernova(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                      deadline=None):
+    board = "CareerNova"
+    errors, stopped = [], False
+    dupes_before = meta["duplicates"]
+    new = 0
+    # CareerNova is a client-side Firestore app: no keyword URL and no per-job
+    # URL. Only the first family query is used; the rest are recorded as
+    # skipped. A synthetic ?job=<slug> key gives each vacancy a stable identity
+    # for deduplication; the real board URL is kept as source_url.
+    for idx, q in enumerate(queries):
+        if stopped:
+            note_skip(stats, "board stopped after restriction signal")
+            continue
+        if idx:
+            note_skip(stats, "board has no keyword URL; first query only")
+            continue
+        if not budget_left(deadline, stats):
+            note_skip(stats, "runtime budget reached")
+            continue
+        unit = q
+        keyword = q.get("label", "")
+        location = "(catalogue endpoint)"
+        new_before, cards = new, []
+        stats["executed"] += 1
+        stats["units"].append(q.get("family", "manual_queries"))
+        stats["locations"].append(location)
+        try:
+            resp = page.goto("https://careernova.net/jobs",
+                             timeout=int(budget["timeout_seconds"]) * 1000, wait_until="load")
+            signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+            if signal:
+                errors.append(f"restriction signal {signal}: board stopped")
+                stats["restriction_stops"] += 1
+                backoff(budget, stats)
+                stopped = True
+            else:
+                stats["pages"] += 1
+                try:
+                    page.wait_for_selector("div[role='button'][aria-label]", timeout=15000)
+                    page.wait_for_timeout(2000)
+                except Exception:
+                    note_skip(stats, "no job cards rendered")
+                cards = page.locator("div[role='button'][aria-label]").evaluate_all("""els => els.filter(e => e.querySelector('h3')).map(e => {
+                  const lines = (e.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                  const start = /^[A-Z]{2}$/.test(lines[0] || '') ? 1 : 0;
+                  return {title: e.getAttribute('aria-label') || e.querySelector('h3').innerText.trim(),
+                    company: lines[start + 1] || '', location: lines[start + 2] || '',
+                    posted: lines[start + 3] || ''};
+                })""")
+                cards = cards[:int(budget["max_listings"])]
+                stats["listings"] += len(cards)
+                for i, c in enumerate(cards):
+                    if stopped or not budget_left(deadline, stats):
+                        note_skip(stats, "runtime budget reached")
+                        break
+                    title = clean(c["title"])
+                    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:80]
+                    canon = norm_url("https://careernova.net/jobs?job="
+                                     + urllib.parse.quote(slug or "vacancy"))
+                    src = "https://careernova.net/jobs"
+                    existing = by_id.get(make_id("careernova", slug, canon)) or by_url.get(canon)
+                    if existing and existing.get("status") != "pending_detail":
+                        mark_duplicate(by_url, canon, board, meta, existing)
+                        note_skip(stats, "known listing")
+                        continue
+                    if stats["details"] >= int(budget["max_details"]):
+                        if not existing:
+                            rec = careernova_listing_rec({**c, "href": src, "id": slug}, keyword, canon)
+                            store_listing(records, by_id, by_url, rec, meta, stats)
+                        note_skip(stats, "detail budget reached")
+                        continue
+                    try:
+                        page.locator("div[role='button'][aria-label]").nth(i).click()
+                        page.wait_for_timeout(600)
+                        d = page.evaluate("""() => ({
+                          title: document.querySelector('h1')?.innerText.trim() || '',
+                          desc: (document.querySelector('.job-description')?.innerText || '').trim()
+                        })""")
+                        if not d["desc"]:
+                            note_skip(stats, "no detail description")
+                            continue
+                        stats["details"] += 1
+                        desc = clean(d["desc"])
+                        rec = careernova_listing_rec({**c, "href": src, "id": slug}, keyword, canon)
+                        closing = re.search(r"(?:Closing date|Deadline|Closes)\s*[:\-]?\s*([^\n]{3,80})", desc, re.I)
+                        rec.update({
+                            "job_title": clean(d["title"]) or title or "unknown",
+                            "description": desc[:12000],
+                            "closing_date": clean(closing.group(1)) if closing else "unknown",
+                            "employment_type": detect_employment(desc),
+                        })
+                        req = re.search(r"(?:Requirements|Qualifications|Required skills)([^\\n]{0,80}[\\s\\S]{0,2500})", desc, re.I)
+                        rec["requirements"] = clean(req.group(1))[:2500] if req else "unknown"
+                        rs, el = detect_remote(rec["location"], rec["job_title"], desc)
+                        rec["remote_status"], rec["remote_eligibility"] = rs, el
+                        rec["salary"], rec["currency"] = detect_salary(desc)
+                        rec["status"] = "active"
+                        if existing:
+                            rec["job_id"] = existing["job_id"]
+                            add_record(records, by_id, by_url, rec, meta)
+                            stats["hydrated"] += 1
+                        elif add_record(records, by_id, by_url, rec, meta):
+                            new += 1
+                    except Exception as e:
+                        errors.append(f"{slug[:60]}: {type(e).__name__}: {str(e)[:100]}")
+                        stats["errors"] += 1
+                        if "CONNECTION" in str(e).upper() and "RESET" in str(e).upper():
+                            stopped = True
+                            stats["restriction_stops"] += 1
+                    time.sleep(float(budget["delay_seconds"]))
+        except Exception as e:
+            errors.append(f"{keyword}: {type(e).__name__}: {str(e)[:120]}")
+            stats["errors"] += 1
+        meta["queries"].append({"board": board, "keyword": keyword, "location": location,
+                                "family": q.get("family", "manual_queries"),
+                                "found": len(cards), "new": new - new_before,
+                                "errors": errors[-1] if errors else ""})
+    meta["discovered"] += stats["listings"]
+    meta["new"] += new
+    finish_board(meta, board, stats, errors,
+                 f"{stats['listings']} cards, {new} new, {stats['details']} details, "
+                 f"{stats['pending']} pending detail", dupes_before)
+
+def search_unjobsapp(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                     deadline=None):
+    spec = {
+        "board": "UN & NGO Jobs",
+        "prefix": "unngojobs",
+        "location": "(catalogue endpoint)",
+        "url": "https://unjobsapp.org/country/87/malawi",
+        "card_selector": "ul.jobs > li",
+        "card_js": """els => els.filter(e => e.querySelector('a[href^="/job/"]')).map(e => {
+          const a = e.querySelector('a[href^="/job/"]');
+          const bits = (e.querySelector('.muted')?.innerText || '').split('·').map(s => s.trim()).filter(Boolean);
+          const m = (a.getAttribute('href') || '').match(/\\/job\\/(\\d+)\\//);
+          return {id: m ? m[1] : '', href: a.href, title: (a.innerText || '').trim(),
+            company: bits[0] || '', location: bits[1] || '',
+            closing: (bits.find(s => /deadline/i.test(s)) || '').replace(/^deadline\\s*/i, ''),
+            posted: '', type: bits.slice(2).join(' · ')};
+        })""",
+        "detail_js": """() => {
+          const root = document.querySelector('.description') || document.querySelector('main') || document.body;
+          const dds = [...document.querySelectorAll('.facts dd')].map(d => d.innerText.trim());
+          const facts = dds.filter(Boolean).join(' ');
+          const apply = [...document.querySelectorAll('.actions a.btn.primary')]
+            .find(a => /^https?:/.test(a.href));
+          const dates = (document.querySelector('.dates')?.innerText || '').replace(/\\s+/g, ' ').trim();
+          const posted = (dates.match(/Posted\\s+([0-9]{1,2}\\s+[A-Za-z]{3}\\s+\\d{4})/) || [])[1] || '';
+          const closing = (dates.match(/Deadline\\s+([0-9]{1,2}\\s+[A-Za-z]{3}\\s+\\d{4})/) || [])[1] || '';
+          return {desc: [root.innerText.trim(), facts].filter(Boolean).join('\\n\\n'),
+            title: document.querySelector('h1')?.innerText.trim() || '', company: '',
+            location: (document.querySelector('a[href^="/country/"]')?.innerText || '').trim(),
+            posted, closing, type: '', requirements: facts,
+            canonical: apply ? apply.href : ''};
+        }""",
+    }
+    return search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                                 budget, stats, spec, deadline)
+
+
+def search_ngojobs(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                   deadline=None):
+    spec = {
+        "board": "NGO Jobs in Africa",
+        "prefix": "ngojobsafrica",
+        "location": "(catalogue endpoint)",
+        "url": "https://ngojobsinafrica.com/job-location/malawi/",
+        "card_selector": "article.loadmore-item.noo_job",
+        "card_js": """els => els.filter(e => e.querySelector('h2 a[href*="/job/"]')).map(e => {
+          const a = e.querySelector('h2 a[href*="/job/"]');
+          const dates = (e.querySelector('.job-date time')?.innerText || '').replace(/\\s+/g, ' ').trim();
+          const dm = dates.match(/([A-Z][a-z]+ \\d{1,2}, \\d{4})\\s*-\\s*([A-Z][a-z]+ \\d{1,2}, \\d{4})/);
+          return {id: '', href: a.href, title: (a.innerText || '').trim(),
+            company: (e.querySelector('.job-company')?.innerText || '').trim(),
+            location: (e.querySelector('.job-location')?.innerText || '').replace(/\\s+/g, ' ').trim(),
+            posted: dm ? dm[1] : '', closing: dm ? dm[2] : '',
+            type: (e.querySelector('.job-type')?.innerText || '').trim()};
+        })""",
+        "detail_js": """() => {
+          const root = document.querySelector('.job-desc') || document.querySelector('.entry-content')
+            || document.querySelector('main') || document.body;
+          const apply = [...root.querySelectorAll('a')].find(a =>
+            /^https?:/.test(a.href) && !a.href.includes('ngojobsinafrica.com') &&
+            /apply|grnh|recruit|jobs/i.test(a.href));
+          return {desc: root.innerText.trim(),
+            title: document.querySelector('h1')?.innerText.trim() || '', company: '',
+            location: '', posted: '', closing: '', type: '', requirements: '',
+            canonical: apply ? apply.href : ''};
+        }""",
+    }
+    return search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                                 budget, stats, spec, deadline)
+
+
+def search_impactpool(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                      deadline=None):
+    spec = {
+        "board": "Impactpool Jobs",
+        "prefix": "impactpool",
+        "location": "(catalogue endpoint)",
+        "url": "https://www.impactpool.org/search",
+        "card_selector": "a[href^='/jobs/']",
+        "card_js": """els => els.filter(a => a.querySelector('h3')).map(a => {
+          const box = a.closest('article, li') || a.parentElement || a;
+          const lines = (box.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+          const m = (a.getAttribute('href') || '').match(/\\/jobs\\/(\\d+)/);
+          const idx = lines.findIndex(s => s === (a.querySelector('h3')?.innerText || '').trim());
+          return {id: m ? m[1] : '', href: a.href,
+            title: (a.querySelector('h3')?.innerText || '').trim(),
+            company: lines[idx + 1] || '', location: lines[idx + 2] || '',
+            posted: '', closing: '', type: ''};
+        })""",
+        "detail_js": """() => {
+          const root = document.querySelector('.job-description, .job-detail, [itemprop="description"], article')
+            || document.querySelector('main') || document.body;
+          const text = (document.body.innerText || '').replace(/\\s+/g, ' ');
+          const closing = (text.match(/Application deadline:\\s*([A-Za-z]+ \\d{1,2}, \\d{4})/i) || [])[1] || '';
+          const apply = [...document.querySelectorAll('a[href^="/jobs/"]')]
+            .find(a => /\\/apply/.test(a.getAttribute('href') || ''));
+          return {desc: root.innerText.trim(),
+            title: document.querySelector('h1')?.innerText.trim() || '', company: '',
+            location: '', posted: '', closing, type: '', requirements: '',
+            canonical: apply ? new URL(apply.href, window.location.href).href : ''};
+        }""",
+    }
+    return search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                                 budget, stats, spec, deadline)
+
+
+def search_unjobs(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, stats,
+                  deadline=None):
+    spec = {
+        "board": "UNjobs.org",
+        "prefix": "unjobs",
+        "location": "(catalogue endpoint)",
+        "url": "https://unjobs.org/duty_stations/malawi",
+        "card_selector": "a[href*='/vacancies/']",
+        "card_js": """els => els.filter(a => /\\/vacancies\\/\\d+/.test(a.getAttribute('href') || '')).map(a => {
+          const row = a.closest('tr, li, div') || a.parentElement || a;
+          const text = (row.innerText || '').replace(/\\s+/g, ' ').trim();
+          const m = (a.getAttribute('href') || '').match(/\\/vacancies\\/(\\d+)/);
+          const u = text.match(/Updated:\\s*([0-9T:Z.-]+)/);
+          return {id: m ? m[1] : '', href: a.href, title: (a.innerText || '').trim(),
+            company: '', location: '', posted: u ? u[1].slice(0, 10) : '',
+            closing: '', type: ''};
+        })""",
+        "detail_js": """() => {
+          const root = document.querySelector('article, main') || document.body;
+          const text = (document.body.innerText || '').replace(/\\s+/g, ' ');
+          const org = [...document.querySelectorAll('a[href*="/organizations/"]')]
+            .map(a => a.innerText.trim()).filter(Boolean)[0] || '';
+          const country = [...document.querySelectorAll('a[href*="/duty_stations/"]')]
+            .map(a => a.innerText.trim()).filter(Boolean)[0] || '';
+          const city = [...document.querySelectorAll('a[href*="/duty_stations/"], a[href*="/field_locations/"]')]
+            .map(a => a.innerText.trim()).filter(Boolean)[1] || '';
+          const u = text.match(/Updated:\\s*([0-9T:Z.-]+)/);
+          return {desc: root.innerText.trim(),
+            title: document.querySelector('h1, h2')?.innerText.trim() || '', company: org,
+            location: [city, country].filter(Boolean).join(', '),
+            posted: u ? u[1].slice(0, 10) : '', closing: '', type: '', requirements: ''};
+        }""",
+    }
+    return search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                                 budget, stats, spec, deadline)
+
+
+# ---------------------------------------------------------------- report
+
+def write_briefs(records):
+    """Write one self-contained generation brief per strong (90+) vacancy.
+
+    No resume or cover-letter draft is created here. The brief is the only
+    handoff to the ad hoc writing step.
+    """
+    shortlist = ROOT / "shortlist"
+    shortlist.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for r in records.values():
+        if r.get("match_band") != "strong" or r.get("status") == "excluded":
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "-", f"{r.get('job_title','job')}-{r.get('company','')}".lower()).strip("-")[:70]
+        folder = shortlist / f"{TODAY}_{slug or 'vacancy'}"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "BRIEF.md"
+        if path.exists():
+            r["brief_path"] = str(path)
+            continue
+        body = "\n".join([
+            "# Application generation brief", "",
+            f"Job: {r.get('job_title','unknown')}",
+            f"Company: {r.get('company','unknown')}",
+            f"Location: {r.get('location','unknown')}",
+            f"Source: {r.get('source_url','unknown')}",
+            f"Search unit: {r.get('search_unit','unknown')}",
+            f"Match score: {r.get('match_score','unknown')} / 100 (band: strong)",
+            "", "## Matched evidence", "",
+            r.get("matched_qualifications", "none verified")[:3000], "",
+            "## Gaps and unverified items", "",
+            r.get("missing_requirements", "none identified")[:3000], "",
+            "## Real job description", "",
+            (r.get("description", "") or "")[:8000], "",
+            "## Required outputs", "",
+            "Produce a top-1% professional resume and a cover letter of at most 250 words.",
+            "Follow `resume_templates/PANEL-SPEC.md` exactly.",
+            "Use only facts from the master resume and this job description. Do not invent numbers, skills, experience, achievements, certifications or projects.",
+            "Place the finished text into `data.json` and the cover-letter markdown, then render with `build_resume.py` and `build_cover_letter.py`.",
+            "", "## Additional outputs required for 90+ roles", "",
+            "1. An ATS-style score out of 100 for the tailored resume, with the reasoning.",
+            "2. A short rationale for why the resume and cover letter fit this role.",
+            "3. A 30-second talking-point script for this role.",
+            "Record all three in `MATCH-NOTES.md`.", "",
+        ])
+        path.write_text(body, encoding="utf-8")
+        r["brief_path"] = str(path)
+        r["document_status"] = "brief_ready"
+        count += 1
+    return count
+
+
+def write_report(records, cfg, meta):
+    lines = ["# Location-first job discovery report", "",
+             f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", "",
+             "## Search units", "", "| Unit | Location | Workplace | Malawi eligibility filter |", "|---|---|---|---|"]
+    for u in cfg.get("search_units", []):
+        lines.append(f"| {u['label']} | {u.get('location','')} | {u.get('workplace','')} | "
+                     f"{'yes' if u.get('eligibility_filter') else 'no'} |")
+    lines += ["", "## Boards", "", "| Board | Status | Details |", "|---|---|---|"]
+    for b in cfg["boards"]:
+        name = b["name"]
+        if not b.get("enabled"):
+            lines.append(f"| {name} | disabled | {b.get('limitations','')[:120]} |")
+        elif meta["errors"].get(name):
+            lines.append(f"| {name} | partial | {meta['boards'].get(name,'')}; "
+                         f"{str(meta['errors'][name][:1])[:140]} |")
+        else:
+            lines.append(f"| {name} | ok | {meta['boards'].get(name,'no results this run')} |")
+    bands = {b: sum(1 for r in records.values() if r.get("match_band") == b)
+             for b in ("poor", "fair", "review", "strong")}
+    briefs = sum(1 for r in records.values()
+                 if r.get("brief_path") not in ("", "unknown", None))
+    lines += ["", "## Results", "",
+              f"- Listings discovered: {meta['discovered']}",
+              f"- Duplicate sightings: {meta['duplicates']}",
+              f"- Unique vacancies in jobs.csv: {len(records)}",
+              f"- Bands: poor {bands['poor']}; fair {bands['fair']}; "
+              f"review {bands['review']}; strong {bands['strong']}",
+              f"- Generation briefs written: {briefs} (strong roles only)",
+              f"- Drafts generated automatically: 0", "",
+              "## Top matches", ""]
+    high = sorted((r for r in records.values() if r.get("match_band") == "strong"),
+                  key=lambda r: -int(r.get("match_score") or 0))
+    for r in high[:10]:
+        lines.append(f"- **{r['match_score']}** — {r['job_title']} at {r['company']} "
+                     f"({r['location']}, {r['source_board']}) — {r['source_url']}")
+    if not high:
+        lines.append("- No strong matches yet.")
+    lines += ["", "## Limitations", "",
+              "- Scores are transparent evidence-based heuristics, not official ATS scores.",
+              "- No keyword search or rotation is used. Locations come from each board's filter "
+              "or from real vacancy text; zero results are reported as zero.",
+              "- No resume or cover-letter draft is generated during discovery. Briefs are "
+              "written only for strong roles and drafts are produced on request.",
+              "- No applications, emails or recruiter contact are sent.", ""]
+    REPORT_FILE.write_text("\n".join(lines), encoding="utf-8")
+
+
+def save_outputs(records, cfg, meta):
+    score_all(records, cfg["_resume_text"])
+    write_briefs(records)
+    save_jobs(records)
+    write_report(records, cfg, meta)
+
+
+def main():
+    cfg = load_config()
+    configure_profile(cfg)
+    units = generate_units(cfg)
+    runtime_minutes = 15.0
+    deadline = time.monotonic() + runtime_minutes * 60
+    log(f"Config loaded; {len(cfg.get('search_units', []))} search units across "
+        f"{sum(1 for b in cfg['boards'] if b.get('enabled'))} enabled boards")
+    log(f"Overall runtime budget: {runtime_minutes:g} minutes")
+    log("Master resume read-only: " + CONFIG_FILE.name)
+    records, by_url = load_jobs()
+    by_id = {r["job_id"]: r for r in records.values()}
+    initial = len(records)
+    log(f"Loaded {initial} existing vacancies from {JOBS_FILE.name}")
+    meta = {"discovered": 0, "duplicates": 0, "new": 0, "excluded": 0, "queries": [],
+            "boards": {}, "board_stats": {}, "errors": {}}
+    for r in records.values():
+        if is_excluded(r) and r.get("status") != "excluded":
+            r["status"] = "excluded"
+            meta["excluded"] += 1
+    adapters = {"LinkedIn Jobs": search_linkedin, "ReliefWeb Jobs": search_reliefweb,
+                "UN Careers": search_un, "Job Search Malawi": search_jobsearchmalawi,
+                "Careers Malawi": search_careersmw, "Aganyu": search_aganyu,
+                "CareerAd Malawi": search_careerad, "Mthandizi": search_mthandizi,
+                "Malawi Jobs": search_malawijobs, "Malawi24 Marketplace": search_malawi24,
+                "CareerNova": search_careernova, "UN & NGO Jobs": search_unjobsapp,
+                "NGO Jobs in Africa": search_ngojobs, "Impactpool Jobs": search_impactpool,
+                "UNjobs.org": search_unjobs}
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+        except Exception:
+            log("Installed Chrome channel unavailable; falling back to bundled Chromium")
+            browser = pw.chromium.launch(headless=True)
+        ctx = browser.new_context(user_agent=UA, locale="en-US")
+        for b in cfg["boards"]:
+            if not b["enabled"] or b["name"] not in adapters:
+                continue
+            name = b["name"]
+            scheduled = units[name]
+            if b.get("catalogue"):
+                scheduled = scheduled[:1]
+            log(f"Searching {name} ({len(scheduled)} unit run(s)) ...")
+            discovered_before = meta["discovered"]
+            page = ctx.new_page()
+            budget = board_budget(cfg, name)
+            stats = new_board_stats(budget, len(units[name]), len(scheduled))
+            cap = float(budget.get("time_budget_seconds") or 0)
+            board_deadline = (min(deadline, time.monotonic() + cap) if cap > 0 else deadline)
+            if not budget_left(board_deadline, stats):
+                note_skip(stats, "runtime budget reached")
+                meta["boards"][name] = "skipped: runtime budget reached"
+                meta["board_stats"][name] = stats
+                save_outputs(records, cfg, meta)
+                page.close()
+                continue
+            try:
+                for q in scheduled:
+                    CURRENT_UNIT.update(q)
+                    CURRENT_UNIT["catalogue"] = bool(b.get("catalogue"))
+                    adapters[name](ctx, page, cfg, [q], records, by_id, by_url,
+                                   meta, budget, stats, board_deadline)
+            except Exception as e:
+                msg = f"{type(e).__name__}: {str(e)[:180]}"
+                log(f"{name} failed: {msg}")
+                stats["errors"] += 1
+                meta["errors"].setdefault(name, []).append(msg)
+                meta["boards"][name] = "failed after partial results"
+                meta["board_stats"][name] = stats
+            # Adapters increment meta["discovered"] on every unit call from the
+            # same running board total. Record the board's final listing count
+            # once instead of counting each unit's cumulative total.
+            meta["discovered"] = discovered_before + stats["listings"]
+            save_outputs(records, cfg, meta)
+            page.close()
+        browser.close()
+    log(f"Done. Unique vacancies: {len(records)} | new this run: {len(records) - initial} | "
+        f"duplicates: {meta['duplicates']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
