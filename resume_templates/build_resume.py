@@ -43,7 +43,15 @@ def build_contacts(items):
 def build_bars(items):
     out = []
     for item in items:
-        pct = max(0, min(100, int(item.get("value", 80))))
+        raw = item.get("value", 80)
+        try:
+            pct = max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            # Text-only entries (e.g. language proficiency) have no numeric
+            # gauge. Show the factual text without inventing a percentage.
+            label = item.get("label") or str(raw)
+            out.append(f'<div class="bar"><div class="lab">{esc(label)}</div></div>')
+            continue
         out.append(
             '<div class="bar">'
             f'<div class="lab">{esc(item["label"])}</div>'

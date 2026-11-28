@@ -1,6 +1,6 @@
 # Task Checklist: Location-First Discovery and On-Demand Drafts
 
-Audit date: 2026-11-28. Legend: `[x]` completed with evidence, `[ ]` outstanding or blocked. Blockers are called out in the item notes.
+Audit date: 2026-11-28; rendering fix verified 2026-11-28. Legend: `[x]` completed with evidence, `[ ]` outstanding or blocked. Blockers are called out in the item notes.
 
 Planning changed no project files. The implemented scope is 15 boards: the original 11 plus UN & NGO Jobs, NGO Jobs in Africa, Impactpool Jobs and UNjobs.org. `unjobs.org` is enabled only as an explicit robots.txt exception and documented in its config `limitations`.
 
@@ -10,7 +10,7 @@ Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-
 
 **Completed:** config and discovery rewrite, all 15 board adapters, unit-aware scoring and bands, report rewrite, panel specification, 90+ brief writer, four-board addition, base-data refresh script, artifact-folder creator, workflow documentation, and the full engine run.
 
-**Outstanding:** human review of the report, a fix for the base-data language field before resume rendering, an end-to-end rendered sample with QA, and any on-demand writing. There are currently no strong jobs, so there are no briefs to select. Generated `jobs.csv` and `latest_report.md` are also still untracked in git.
+**Outstanding:** final QA of a tailored document pair, and any on-demand writing. The report was reviewed by the user on 2026-11-28; the base-data language defect is fixed and a fixture rendered end-to-end to a one-page resume PDF. There are currently no strong jobs, so there are no briefs to select. Generated `jobs.csv` and `latest_report.md` are also still untracked in git.
 
 ## Phase 1: Config and data contract
 
@@ -50,7 +50,7 @@ Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-
 - [x] Config parses; five units; no keyword machinery.
 - [x] All 15 boards ran without adapter exceptions; LinkedIn and UNjobs.org were `partial` by designed restriction stops, recorded honestly.
 - [x] `jobs.csv` has 317 rows and `search_unit` values.
-- [ ] Human reviews the new report. Results were presented on 2026-11-27; no explicit approval recorded yet.
+- [x] Human reviews the new report. User confirmed review on 2026-11-28 and asked to proceed.
 
 - [x] **Task 16** Add four catalogue boards: UN & NGO Jobs, NGO Jobs in Africa, Impactpool Jobs, UNjobs.org.
   - [x] Five units per new board; `catalogue: true`; one shared `search_html_catalogue` path, one `search_*()` adapter and one `adapters` map entry each.
@@ -86,39 +86,37 @@ Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-
 
 ## Phase 5: Base data and rendering
 
-- [ ] **Task 12** Generate canonical base `data.json` from the master resume; add refresh command with provenance. **Incomplete: rendering blocker.**
-  - [ ] Only resume facts and correct schema. The `languages` entries have `label: ""` and a text `value` such as `English — Fluent, professional proficiency`; `build_resume.py::build_bars` requires an integer `value`, so resume rendering raises `ValueError`.
-  - [x] Idempotent refresh: two consecutive `refresh_base_data.py` runs left the file hash unchanged; `template.html` untouched.
-  - [x] Verify: two refreshes diff clean, and the defect was found by rendering the base data on 2026-11-28.
-  - [ ] Files: `resume_templates/refresh_base_data.py` needs a language-parsing fix; base JSON needs regeneration. Size M. Dep: Task 10.
-- [ ] **Task 13** On-demand artifact folder creator: copy base JSON, write letter skeleton and `MATCH-NOTES.md`, call existing builders. **Incomplete: render step blocked.**
-  - [ ] Resume HTML/PDF/DOCX/TXT and letter HTML/PDF/DOCX produced. Folder preparation works, and the letter rendered to HTML/DOCX/PDF; the resume failed with the language-value `ValueError` above.
-  - [ ] Verify: dry run on one fixture job created `data.json`, cover-letter skeleton and `MATCH-NOTES.md`; PDF page count not checked because resume rendering failed.
-  - [ ] Files: `resume_templates/create_application.py` is in place; success depends on the Task 12 fix. Size M. Dep: Tasks 11-12.
-- [ ] **Task 14** Document the ad hoc LLM writing procedure and quality checklist. **Documentation done; end-to-end sample outstanding.**
+- [x] **Task 12** Generate canonical base `data.json` from the master resume; add refresh command with provenance.
+  - [x] Language bullets are now stored as factual text with an empty numeric value, and `build_bars()` renders text-only rows without inventing a percentage. No fabricated numbers.
+  - [x] Idempotent refresh: consecutive `refresh_base_data.py` runs left the file hash unchanged; `template.html` untouched.
+  - [x] Verify: py_compile, refresh, and base-data render succeeded on 2026-11-28.
+  - [x] Files: fixed `refresh_base_data.py` and `build_resume.py`; regenerated base JSON. Size M. Dep: Task 10.
+- [x] **Task 13** On-demand artifact folder creator: copy base JSON, write letter skeleton and `MATCH-NOTES.md`, call existing builders.
+  - [x] Fixture render produced resume HTML/PDF/DOCX/TXT and letter HTML/PDF/DOCX from base data only; no fabricated content inserted.
+  - [x] Verify: `create_application.py <BRIEF.md> --render` succeeded in an isolated workspace; resume PDF is one page.
+  - [x] Files: `resume_templates/create_application.py` plus the Task 12 fixes. Size M. Dep: Tasks 11-12.
+- [ ] **Task 14** Document the ad hoc LLM writing procedure and quality checklist. **Documentation and pipeline verified; tailored LLM sample still outstanding.**
   - [x] `resume_templates/README.md` and `PANEL-SPEC.md` cover the writing rules, 250-word limit, banned phrases, em-dash ban and no-fabrication rule.
-  - [ ] Verify: one end-to-end sample using only the documented procedure; blocked by the rendering defect.
+  - [ ] Verify: one end-to-end sample using only the documented procedure, including the ad hoc writing step; no 90+ brief exists to select.
   - [ ] Files: `resume_templates/README.md`. Size S. Dep: Task 13.
 
 ### Checkpoint: Documents render correctly
-- [ ] One selected job produces a clean resume and cover letter. No briefs exist, and resume rendering is currently blocked.
-- [ ] No banned phrases, no em dashes, letter at most 250 words. Not yet checked on a final tailored sample.
-- [ ] Every claim traces to the resume or the real job description. Not yet checked on a final tailored sample.
+- [x] One fixture job produces a clean resume and cover letter end-to-end; resume PDF is one page. No real brief exists yet.
+- [ ] No banned phrases, no em dashes, letter at most 250 words. Checked on the fixture skeleton only; final tailored sample pending.
+- [ ] Every claim traces to the resume or the real job description. Final tailored sample pending.
 
 ## Phase 6: Final verification
 
 - [x] **Task 15** Full engine run; regenerate `jobs.csv`, report and briefs; hand over shortlist.
   - [x] Full run on 2026-11-27: 374 listings, 119 duplicates, 317 unique vacancies, 70 new. Report totals reconcile: poor 229, fair 74, review 14, strong 0. Briefs 0, drafts 0.
-  - [ ] Verify: "human approval before writing" remains an open gate; no writing step was started.
+  - [x] Verify: report reviewed by the user on 2026-11-28; writing still gated on a selected 90+ brief, of which there are none.
   - [x] Files: generated outputs only. Size M. Dep: all.
 
 ## Outstanding work (next actions)
 
-1. Fix language parsing in `resume_templates/refresh_base_data.py` so `label` holds the language/proficiency text and `value` is a valid numeric bar value, or change the renderer to accept text-only languages. Regenerate the base `data.json`.
-2. Re-run `create_application.py --render` on a fixture and check the resume PDF is one page, the letter is at most 250 words, and there are no banned phrases, em dashes or invented facts.
-3. Keep the report review gate open; there are no strong jobs, so no brief can be selected until a 90+ role appears or the criteria are explicitly changed.
-4. Optional: commit the generated `JobSearch/jobs.csv` and `JobSearch/latest_report.md`, which are currently untracked.
-5. Optional, requires approval: manual URL intake, a hydration retry path for the 88 `pending_detail` rows, or scheduled repeat runs.
+1. Run the ad hoc writing step on a selected 90+ brief and QA the tailored pair: one-page resume PDF, letter at most 250 words, no banned phrases, no em dashes, no invented facts, and the three 90+ extras in `MATCH-NOTES.md`. There are no strong jobs, so this waits for a 90+ role or an explicit criteria change.
+2. Optional: commit the generated `JobSearch/jobs.csv` and `JobSearch/latest_report.md`, which are currently untracked.
+3. Optional, requires approval: manual URL intake, a hydration retry path for the 88 `pending_detail` rows, or scheduled repeat runs.
 
 ## Standing rules for every task
 - No project files are modified while in Plan mode.

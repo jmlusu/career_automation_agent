@@ -4,6 +4,9 @@ Tailored resumes generated from the master resume
 (`../Master_Resume/Jacob Mlusu Master Resume 2026.md`) using the **Naukri Executive Pro**
 three-column layout.
 
+> **Workflow boundary:** this README describes the legacy, renderer-first workflow. Shortlist-driven generation is governed by Increment 4 gates, manifests, evidence, versioning, and human review; see
+> [`../docs/increment4-document-generation-workflow.md`](../docs/increment4-document-generation-workflow.md).
+
 ## Structure
 
 ```
@@ -85,3 +88,37 @@ for portals that insist on an editable file.
 
 Scores, keyword coverage and tailoring decisions for each application are recorded in that
 artifact folder's `MATCH-NOTES.md`.
+
+## On-demand application workflow (location-first discovery)
+
+The discovery engine no longer generates drafts. It writes a `BRIEF.md` under
+`JobSearch/shortlist/` only for roles scoring 90 or above.
+
+1. Select a brief in `JobSearch/shortlist/`.
+2. Prepare the artifact folder:
+   ```
+   python create_application.py "..\JobSearch\shortlist\<folder>\BRIEF.md"
+   ```
+   This copies the canonical base `data.json` from `artifacts/_base/`, creates a cover-letter
+   skeleton and `MATCH-NOTES.md` in top-level `artifacts/<date>_<company>_<role>/`, and changes
+   no template file.
+3. Give the brief, `PANEL-SPEC.md`, the base `data.json` and the master resume to whichever LLM
+   is running at the time. Produce the tailored resume text and a cover letter of at most
+   250 words. Use only facts in the master resume and the job description. Never invent
+   numbers, skills, experience, achievements, certifications or projects.
+4. Put the tailored text into that folder's `data.json` and cover-letter markdown.
+5. Render:
+   ```
+   python build_resume.py "..\artifacts\<folder>\data.json" -o "..\artifacts\<folder>"
+   python build_cover_letter.py "..\artifacts\<folder>\cover-letter-<company>-<role>.md" -o "..\artifacts\<folder>"
+   ```
+6. Quality check: one-page PDF, letter at most 250 words, no banned phrases, no em dashes,
+   no invented facts, and all three 90+ extras recorded in `MATCH-NOTES.md`.
+
+Refresh the canonical base after the master resume changes:
+
+```
+python refresh_base_data.py
+```
+
+The refresh writes only `artifacts/_base/data.json`. It never overwrites per-job folders.
