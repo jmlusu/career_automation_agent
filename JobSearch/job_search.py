@@ -3275,6 +3275,8 @@ def main():
                         deadline_s, HANDOFF_QUEUE)
                     meta["handoff"][name] = {"id": req["id"], "challenge": challenge}
                     meta["boards"][name] = "handoff_pending"
+                    meta["board_stats"][name] = stats
+                    meta["discovered"] = discovered_before + stats["listings"]
                     deferred.append((b, req, scheduled))
                     save_outputs(records, cfg, meta)
                     page.close()
