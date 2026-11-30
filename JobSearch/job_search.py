@@ -761,6 +761,17 @@ def challenge_from_run(name, meta, stats, page):
     return login_wall(page)
 
 
+def handoff_status(challenge, outcome):
+    """Map a handoff outcome to the report status users see."""
+    if outcome == "continued":
+        return "handoff-ok"
+    if "login" in (challenge or "").lower():
+        return "login-required"
+    if outcome == "timeout":
+        return "handoff-timeout"
+    return "partial"
+
+
 def backoff(budget, stats):
     secs = float(budget.get("backoff_seconds") or 0)
     if secs > 0:
@@ -3279,12 +3290,7 @@ def main():
             outcome = bh.wait_for_outcome(req["id"], req["deadline"], HANDOFF_QUEUE)
             first_challenge = meta["handoff"].get(name, {}).get("challenge", "")
             if outcome != "continued":
-                if "login" in first_challenge.lower():
-                    meta["boards"][name] = "login-required"
-                elif outcome == "timeout":
-                    meta["boards"][name] = "handoff-timeout"
-                else:
-                    meta["boards"][name] = "partial"
+                meta["boards"][name] = handoff_status(first_challenge, outcome)
                 meta["errors"].setdefault(name, []).append(f"handoff {outcome}")
                 save_outputs(records, cfg, meta)
                 continue

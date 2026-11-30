@@ -80,5 +80,6 @@ def wait_for_outcome(request_id, deadline, queue_path=HANDOFF_QUEUE, poll=0.25):
             if rec.get("kind") == "outcome" and rec.get("id") == str(request_id):
                 return rec["outcome"]
         if time.time() >= float(deadline):
+            write_outcome(request_id, "timeout", queue_path)
             return "timeout"
         time.sleep(max(0.01, float(poll)))
