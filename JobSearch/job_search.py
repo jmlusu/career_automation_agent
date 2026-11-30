@@ -3253,7 +3253,7 @@ def main():
                 meta["errors"].setdefault(name, []).append(msg)
                 meta["boards"][name] = "failed after partial results"
                 meta["board_stats"][name] = stats
-            if budget.get("handoff_enabled"):
+            if b.get("handoff_enabled"):
                 challenge = challenge_from_run(name, meta, stats, page)
                 if challenge:
                     evidence = (meta["errors"].get(name) or [challenge])[0]
