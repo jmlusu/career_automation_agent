@@ -3267,7 +3267,7 @@ def main():
                     deferred.append((b, req, scheduled))
                     save_outputs(records, cfg, meta)
                     page.close()
-                    break
+                    continue
             # Adapters increment meta["discovered"] on every unit call from the
             # same running board total. Record the board's final listing count
             # once instead of counting each unit's cumulative total.
@@ -3277,11 +3277,18 @@ def main():
         for b, req, scheduled in deferred:
             name = b["name"]
             outcome = bh.wait_for_outcome(req["id"], req["deadline"], HANDOFF_QUEUE)
+            first_challenge = meta["handoff"].get(name, {}).get("challenge", "")
             if outcome != "continued":
-                meta["boards"][name] = f"handoff-{outcome}"
+                if "login" in first_challenge.lower():
+                    meta["boards"][name] = "login-required"
+                elif outcome == "timeout":
+                    meta["boards"][name] = "handoff-timeout"
+                else:
+                    meta["boards"][name] = "partial"
                 meta["errors"].setdefault(name, []).append(f"handoff {outcome}")
                 save_outputs(records, cfg, meta)
                 continue
+            meta["errors"][name] = []
             page = ctx.new_page()
             budget = board_budget(cfg, name)
             stats = new_board_stats(budget, len(units[name]), len(scheduled))
@@ -3295,7 +3302,14 @@ def main():
                     CURRENT_UNIT["catalogue"] = bool(b.get("catalogue"))
                     adapters[name](ctx, page, cfg, [q], records, by_id, by_url,
                                    meta, budget, stats, board_deadline)
-                meta["boards"][name] = "handoff-ok"
+                retry_challenge = challenge_from_run(name, meta, stats, page)
+                if retry_challenge:
+                    backoff(budget, stats)
+                    meta["errors"].setdefault(name, []).append(
+                        f"challenge after handoff: {retry_challenge}")
+                    meta["boards"][name] = "partial"
+                else:
+                    meta["boards"][name] = "handoff-ok"
             except Exception as e:
                 msg = f"{type(e).__name__}: {str(e)[:180]}"
                 meta["errors"].setdefault(name, []).append(msg)
