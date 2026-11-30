@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+import browse_handoff as bh
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -32,6 +34,8 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = ROOT / "job_search.md"
 JOBS_FILE = ROOT / "jobs.csv"
 REPORT_FILE = ROOT / "latest_report.md"
+PROFILE_DIR = ROOT / ".browser-profile"
+HANDOFF_QUEUE = PROFILE_DIR / "handoffs.jsonl"
 
 FIELDS = [
     "job_id", "job_title", "company", "location", "remote_status", "remote_eligibility",
@@ -727,6 +731,34 @@ def response_restriction(resp, budget):
             f"http {code}", "access denied", "authentication required")):
         return f"http {code}"
     return ""
+
+
+def login_wall(page):
+    """Return a reason when a page is a login wall, without reading credentials."""
+    try:
+        url = (page.url or "").lower()
+        body = (page.content() or "")[:20000].lower()
+        has_password = page.locator('input[type="password"]').count() > 0
+    except Exception:
+        return ""
+    if any(s in url for s in ("/login", "/signin", "/sign-in", "/auth")):
+        return "login wall"
+    if has_password:
+        return "password field"
+    if "sign in to" in body and "job" not in body:
+        return "sign-in required"
+    return ""
+
+
+def challenge_from_run(name, meta, stats, page):
+    """Return the first challenge reason recorded by an adapter, or a login wall."""
+    for err in meta["errors"].get(name, []):
+        low = err.lower()
+        if "restriction signal" in low or "captcha" in low or "verification" in low:
+            return err[:180]
+    if stats.get("restriction_stops"):
+        return "restriction stop"
+    return login_wall(page)
 
 
 def backoff(budget, stats):
@@ -3063,7 +3095,7 @@ def main():
     initial = len(records)
     log(f"Loaded {initial} existing vacancies from {JOBS_FILE.name}")
     meta = {"discovered": 0, "duplicates": 0, "new": 0, "excluded": 0, "queries": [],
-            "boards": {}, "board_stats": {}, "errors": {}}
+            "boards": {}, "board_stats": {}, "errors": {}, "handoff": {}}
     for r in records.values():
         if is_excluded(r) and r.get("status") != "excluded":
             r["status"] = "excluded"
@@ -3076,13 +3108,18 @@ def main():
                 "CareerNova": search_careernova, "UN & NGO Jobs": search_unjobsapp,
                 "NGO Jobs in Africa": search_ngojobs, "Impactpool Jobs": search_impactpool,
                 "UNjobs.org": search_unjobs}
+    deferred = []
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         try:
-            browser = pw.chromium.launch(channel="chrome", headless=True)
+            ctx = pw.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR), channel="chrome", headless=False,
+                user_agent=UA, locale="en-US")
         except Exception:
-            log("Installed Chrome channel unavailable; falling back to bundled Chromium")
-            browser = pw.chromium.launch(headless=True)
-        ctx = browser.new_context(user_agent=UA, locale="en-US")
+            log("Chrome persistent context unavailable; falling back to bundled Chromium")
+            ctx = pw.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR), headless=False,
+                user_agent=UA, locale="en-US")
         for b in cfg["boards"]:
             if not b["enabled"] or b["name"] not in adapters:
                 continue
@@ -3117,13 +3154,57 @@ def main():
                 meta["errors"].setdefault(name, []).append(msg)
                 meta["boards"][name] = "failed after partial results"
                 meta["board_stats"][name] = stats
+            if budget.get("handoff_enabled"):
+                challenge = challenge_from_run(name, meta, stats, page)
+                if challenge:
+                    evidence = (meta["errors"].get(name) or [challenge])[0]
+                    deadline_s = time.time() + float(
+                        budget.get("time_budget_seconds") or 300)
+                    req = bh.request_handoff(
+                        name, q.get("id", ""), page.url, challenge, evidence,
+                        deadline_s, HANDOFF_QUEUE)
+                    meta["handoff"][name] = {"id": req["id"], "challenge": challenge}
+                    meta["boards"][name] = "handoff_pending"
+                    deferred.append((b, req, scheduled))
+                    save_outputs(records, cfg, meta)
+                    page.close()
+                    break
             # Adapters increment meta["discovered"] on every unit call from the
             # same running board total. Record the board's final listing count
             # once instead of counting each unit's cumulative total.
             meta["discovered"] = discovered_before + stats["listings"]
             save_outputs(records, cfg, meta)
             page.close()
-        browser.close()
+        for b, req, scheduled in deferred:
+            name = b["name"]
+            outcome = bh.wait_for_outcome(req["id"], req["deadline"], HANDOFF_QUEUE)
+            if outcome != "continued":
+                meta["boards"][name] = f"handoff-{outcome}"
+                meta["errors"].setdefault(name, []).append(f"handoff {outcome}")
+                save_outputs(records, cfg, meta)
+                continue
+            page = ctx.new_page()
+            budget = board_budget(cfg, name)
+            stats = new_board_stats(budget, len(units[name]), len(scheduled))
+            cap = float(budget.get("time_budget_seconds") or 0)
+            board_deadline = (min(deadline, time.monotonic() + cap)
+                              if cap > 0 else deadline)
+            discovered_before = meta["discovered"]
+            try:
+                for q in scheduled:
+                    CURRENT_UNIT.update(q)
+                    CURRENT_UNIT["catalogue"] = bool(b.get("catalogue"))
+                    adapters[name](ctx, page, cfg, [q], records, by_id, by_url,
+                                   meta, budget, stats, board_deadline)
+                meta["boards"][name] = "handoff-ok"
+            except Exception as e:
+                msg = f"{type(e).__name__}: {str(e)[:180]}"
+                meta["errors"].setdefault(name, []).append(msg)
+                meta["boards"][name] = "partial after handoff"
+            meta["discovered"] = discovered_before + stats["listings"]
+            save_outputs(records, cfg, meta)
+            page.close()
+        ctx.close()
     log(f"Done. Unique vacancies: {len(records)} | new this run: {len(records) - initial} | "
         f"duplicates: {meta['duplicates']}")
     return 0
