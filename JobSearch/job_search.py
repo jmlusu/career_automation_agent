@@ -1033,7 +1033,9 @@ def search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
         try:
             resp = page.goto(url, timeout=int(budget["timeout_seconds"]) * 1000,
                              wait_until="load")
-            signal = response_restriction(resp, budget) or restriction_signal(page, budget)
+            signal = (response_restriction(resp, budget)
+                      or restriction_signal(page, budget)
+                      or login_wall(page))
             if signal:
                 errors.append(f"restriction signal {signal}: board stopped")
                 stats["restriction_stops"] += 1
@@ -1073,7 +1075,8 @@ def search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
                         dresp = page.goto(c["href"], timeout=int(budget["timeout_seconds"]) * 1000,
                                           wait_until="load")
                         dsignal = response_restriction(dresp, budget) \
-                            or restriction_signal(page, budget)
+                            or restriction_signal(page, budget) \
+                            or login_wall(page)
                         if dsignal:
                             errors.append(f"{canon[:80]}: restriction signal {dsignal}")
                             stats["restriction_stops"] += 1
@@ -3067,6 +3070,12 @@ def write_report(records, cfg, meta):
               "- Scores are transparent evidence-based heuristics, not official ATS scores.",
               "- No keyword search or rotation is used. Locations come from each board's filter "
               "or from real vacancy text; zero results are reported as zero.",
+              "- robots.txt is ignored by explicit user instruction; the user accepts "
+              "accountability for access decisions.",
+              "- CAPTCHA, login, and access checks are completed manually in Browse; the "
+              "engine never automates solving and uses no proxies or identity rotation.",
+              "- The persistent profile at JobSearch/.browser-profile is gitignored. No "
+              "credentials, cookies, or form values are logged.",
               "- No resume or cover-letter draft is generated during discovery. Briefs are "
               "written only for strong roles and drafts are produced on request.",
               "- No applications, emails or recruiter contact are sent.", ""]
@@ -3078,6 +3087,37 @@ def save_outputs(records, cfg, meta):
     write_briefs(records)
     save_jobs(records)
     write_report(records, cfg, meta)
+
+
+def make_handoff_adapter(board, prefix, card_selector):
+    """Build a minimal catalogue adapter for a board reached through Browse handoff."""
+    def adapter(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
+                stats, deadline=None):
+        url = next((b["url"] for b in cfg["boards"] if b["name"] == board), "")
+        spec = {
+            "board": board,
+            "prefix": prefix,
+            "location": "(live board catalogue)",
+            "url": url,
+            "card_selector": card_selector,
+            "card_js": """els => els.map(a => {
+              const text = (a.innerText || '').trim();
+              const lines = text.split('\\n').map(s => s.trim()).filter(Boolean);
+              return {id: '', href: a.href, title: lines[0] || '',
+                      company: lines[1] || '', location: lines[2] || '',
+                      posted: '', closing: '', type: ''};
+            }).filter(c => c.href && c.title)""",
+            "detail_js": """() => {
+              const text = (document.body.innerText || '').trim();
+              const m = text.match(/(?:Requirements|Qualifications)([\\s\\S]{0,3000})/i);
+              return {desc: text.slice(0, 12000), title: document.title || '',
+                      company: '', location: '', posted: '', closing: '', type: '',
+                      requirements: m ? m[1] : ''};
+            }""",
+        }
+        search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                              budget, stats, spec, deadline)
+    return adapter
 
 
 def search_google(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
@@ -3151,7 +3191,17 @@ def main():
                 "Malawi Jobs": search_malawijobs, "Malawi24 Marketplace": search_malawi24,
                 "CareerNova": search_careernova, "UN & NGO Jobs": search_unjobsapp,
                 "NGO Jobs in Africa": search_ngojobs, "Impactpool Jobs": search_impactpool,
-                "UNjobs.org": search_unjobs, "Google Jobs": search_google}
+                "UNjobs.org": search_unjobs, "Google Jobs": search_google,
+                "Mimus Jobs Malawi": make_handoff_adapter(
+                    "Mimus Jobs Malawi", "mjw", 'a[href*="/job"]'),
+                "Job Centre Malawi": make_handoff_adapter(
+                    "Job Centre Malawi", "jcm", 'a[href*="/job"]'),
+                "Malawi Living Hub": make_handoff_adapter(
+                    "Malawi Living Hub", "mlh", 'a[href*="job"]'),
+                "Indeed": make_handoff_adapter(
+                    "Indeed", "ind", 'a[data-jk], a[href*="/viewjob"]'),
+                "Glassdoor": make_handoff_adapter(
+                    "Glassdoor", "gld", 'a[href*="/job-listing"]')}
     deferred = []
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
@@ -3165,9 +3215,14 @@ def main():
                 user_data_dir=str(PROFILE_DIR), headless=False,
                 user_agent=UA, locale="en-US")
         for b in cfg["boards"]:
-            if not b["enabled"] or b["name"] not in adapters:
+            if not b["enabled"]:
                 continue
             name = b["name"]
+            if name not in adapters:
+                meta["boards"][name] = "skipped: no adapter"
+                meta["errors"].setdefault(name, []).append("no adapter registered")
+                save_outputs(records, cfg, meta)
+                continue
             scheduled = units[name]
             if b.get("catalogue"):
                 scheduled = scheduled[:1]
