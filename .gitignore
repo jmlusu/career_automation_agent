@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# --- Job search browser profile: contains private browser state ---
+JobSearch/.browser-profile/
+
 # --- Python ---
 __pycache__/
 *.py[cod]
