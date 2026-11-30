@@ -3080,6 +3080,50 @@ def save_outputs(records, cfg, meta):
     write_report(records, cfg, meta)
 
 
+def search_google(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
+                  stats, deadline=None):
+    """Read live Google Jobs cards only; challenges are handled centrally."""
+    spec = {
+        "board": "Google Jobs",
+        "prefix": "gjl",
+        "location": "(Google Jobs module)",
+        "url": lambda q: ("https://www.google.com/search?ibp=htl;jobs&q="
+                          + urllib.parse.quote(q.get("label", "") + " jobs")),
+        "card_selector": 'div[role="listitem"]',
+        "card_js": """els => els.map(a => {
+          const text = (a.innerText || '').trim();
+          const link = a.querySelector('a[href]');
+          const lines = text.split('\\n').map(s => s.trim()).filter(Boolean);
+          return {
+            id: '',
+            href: link ? link.href : '',
+            title: lines[0] || '',
+            company: lines[1] || '',
+            location: lines[2] || '',
+            posted: '',
+            closing: '',
+            type: ''
+          };
+        }).filter(c => c.href && c.title)""",
+        "detail_js": """() => {
+          const text = (document.body.innerText || '').trim();
+          const m = text.match(/(?:Requirements|Qualifications)([\\s\\S]{0,3000})/i);
+          return {
+            desc: text.slice(0, 12000),
+            title: (document.title || '').split(' - ')[0],
+            company: '',
+            location: '',
+            posted: '',
+            closing: '',
+            type: '',
+            requirements: m ? m[1] : ''
+          };
+        }""",
+    }
+    search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
+                          budget, stats, spec, deadline)
+
+
 def main():
     cfg = load_config()
     configure_profile(cfg)
@@ -3107,7 +3151,7 @@ def main():
                 "Malawi Jobs": search_malawijobs, "Malawi24 Marketplace": search_malawi24,
                 "CareerNova": search_careernova, "UN & NGO Jobs": search_unjobsapp,
                 "NGO Jobs in Africa": search_ngojobs, "Impactpool Jobs": search_impactpool,
-                "UNjobs.org": search_unjobs}
+                "UNjobs.org": search_unjobs, "Google Jobs": search_google}
     deferred = []
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
