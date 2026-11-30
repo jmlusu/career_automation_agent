@@ -404,23 +404,32 @@ The script searches every enabled board, normalises and deduplicates real vacanc
     },
     {
       "name": "Mimus Jobs Malawi",
-      "enabled": false,
+      "enabled": true,
       "url": "https://malawi.mimusjobs.com/",
-      "method": "blocked — Cloudflare 'Performing security verification' interstitial on 2026-11-27 (Ray ID a60d993708c0bc14)",
-      "limitations": "Public access is gated by a bot-verification check. Never solve the check or bypass the block. Manual browser use only.",
+      "method": "live public/login board; challenge or login handoff via Browse",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 0,
-        "max_pages_per_search": 0,
-        "max_listings": 0,
-        "max_details": 0,
-        "delay_seconds": 0,
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
         "timeout_seconds": 35,
-        "retries": 0,
-        "backoff_seconds": 0,
-        "priority": 0,
-        "query_mode": "none",
-        "restriction_signals": []
-      }
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
+      },
+      "access": "challenge_prone",
+      "handoff_enabled": true
     },
     {
       "name": "CareerNova",
@@ -609,82 +618,155 @@ The script searches every enabled board, normalises and deduplicates real vacanc
     },
     {
       "name": "Job Centre Malawi",
-      "enabled": false,
+      "enabled": true,
       "url": "https://app.jobcentre.mw/",
-      "method": "unavailable — landing page only on 2026-11-27; /jobs returns 404; sitemap lists only /, /about/, /terms/ and /privacy/",
-      "limitations": "Job browsing is described in the FAQ as a post-login Jobs section; no public listings, search endpoint or detail pages exist. Automated account login is not used. Manual browser use only.",
+      "method": "live public/login board; challenge or login handoff via Browse",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 0,
-        "max_pages_per_search": 0,
-        "max_listings": 0,
-        "max_details": 0,
-        "delay_seconds": 0,
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
         "timeout_seconds": 35,
-        "retries": 0,
-        "backoff_seconds": 0,
-        "priority": 0,
-        "query_mode": "none",
-        "restriction_signals": []
-      }
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
+      },
+      "access": "login_required",
+      "handoff_enabled": true
     },
     {
       "name": "Malawi Living Hub",
-      "enabled": false,
+      "enabled": true,
       "url": "https://malawilivinghub.com/jobs",
-      "method": "unavailable — HTTP 402 on direct fetch and a browser page titled 'Deployment Paused' on 2026-11-27",
-      "limitations": "No live job listings or search endpoint while the deployment is paused. Manual browser check only until the site is restored.",
+      "method": "live public/login board; challenge or login handoff via Browse",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 0,
-        "max_pages_per_search": 0,
-        "max_listings": 0,
-        "max_details": 0,
-        "delay_seconds": 0,
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
         "timeout_seconds": 35,
-        "retries": 0,
-        "backoff_seconds": 0,
-        "priority": 0,
-        "query_mode": "none",
-        "restriction_signals": []
-      }
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
+      },
+      "access": "challenge_prone",
+      "handoff_enabled": true
     },
     {
       "name": "Indeed",
-      "enabled": false,
+      "enabled": true,
       "url": "https://www.indeed.com/",
-      "method": "blocked — HTTP 403 block page on 2026-11-25; re-checked 2026-11-27: Cloudflare 'Additional Verification Required' interstitial (Ray ID a60d57727cb4c136). robots.txt disallows /jobs and /viewjob for User-agent: *",
-      "limitations": "Manual browser search only. Automated public search is disallowed by the site's robots.txt and gated by bot verification. Never solve the check or bypass the block.",
+      "method": "live public/login board; challenge or login handoff via Browse",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 0,
-        "max_pages_per_search": 0,
-        "max_listings": 0,
-        "max_details": 0,
-        "delay_seconds": 0,
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
         "timeout_seconds": 35,
-        "retries": 0,
-        "backoff_seconds": 0,
-        "priority": 0,
-        "query_mode": "none",
-        "restriction_signals": []
-      }
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
+      },
+      "access": "challenge_prone",
+      "handoff_enabled": true
     },
     {
       "name": "Glassdoor",
-      "enabled": false,
+      "enabled": true,
       "url": "https://www.glassdoor.com/",
-      "method": "blocked — Cloudflare 'Humans only' interstitial on 2026-11-25",
-      "limitations": "Manual browser search only. Never bypass bot verification.",
+      "method": "live public/login board; challenge or login handoff via Browse",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 0,
-        "max_pages_per_search": 0,
-        "max_listings": 0,
-        "max_details": 0,
-        "delay_seconds": 0,
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
         "timeout_seconds": 35,
-        "retries": 0,
-        "backoff_seconds": 0,
-        "priority": 0,
-        "query_mode": "none",
-        "restriction_signals": []
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
+      },
+      "access": "login_required",
+      "handoff_enabled": true
+    },
+    {
+      "name": "Google Jobs",
+      "enabled": true,
+      "url": "https://www.google.com/search?ibp=htl;jobs",
+      "method": "public Google Jobs module; unit text supplied as q; live result cards only",
+      "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation. Markup is volatile; unreadable cards yield honest zero or partial results.",
+      "access": "challenge_prone",
+      "handoff_enabled": true,
+      "catalogue": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ],
+      "budget": {
+        "max_searches": 5,
+        "max_pages_per_search": 1,
+        "max_listings": 20,
+        "max_details": 10,
+        "delay_seconds": 1.5,
+        "timeout_seconds": 35,
+        "retries": 1,
+        "backoff_seconds": 5,
+        "priority": 4,
+        "time_budget_seconds": 300,
+        "query_mode": "unit",
+        "restriction_signals": [
+          "captcha",
+          "verification",
+          "access denied",
+          "http 403",
+          "http 429"
+        ]
       }
     }
   ],
@@ -2935,7 +3017,15 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "eligibility_filter": false,
       "note": "Remote roles open to any location; no Malawi eligibility filter"
     }
-  ]
+  ],
+  "access_policy": {
+    "robots_txt": "ignored_by_user_instruction",
+    "accountability": "User accepts responsibility for access decisions.",
+    "challenge_handling": "manual_browse_handoff",
+    "automated_solving": false,
+    "proxy_or_identity_rotation": false,
+    "profile_dir": "JobSearch/.browser-profile"
+  }
 }
 ```
 
@@ -2983,14 +3073,16 @@ Recommendations: `80-100` → `Strong Match - Pursue`; `70-79` → `Review`; `50
 
 ## Browser execution
 
-- OpenCode Browse is used to verify boards in the authenticated Chrome session.
-- The script uses Playwright driving the installed Chrome channel (`channel="chrome"`) with a normal browser user agent. Bundled Chromium gets HTTP 403 from ReliefWeb and UN Careers, so it is only a fallback.
-- No login is required for enabled boards. Never solve CAPTCHA, bot checks or access controls, and never submit applications, emails or recruiter contact.
+- OpenCode Browse is used to complete CAPTCHA, login, and access-control handoffs in the dedicated persistent Chrome profile at `JobSearch/.browser-profile`.
+- The script uses Playwright with a persistent Chrome context (`channel="chrome"`) and a normal browser user agent. Bundled Chromium is only a fallback when the installed Chrome channel is unavailable.
+- Enabled boards may be public or login-required. Login is completed manually in Browse during a handoff; the engine never signs in autonomously.
+- CAPTCHA, bot checks, and access controls are completed manually by the user in Browse. The engine never solves them automatically and never uses proxies or identity rotation.
+- robots.txt is not consulted. This is an explicit user instruction; the user accepts accountability for access decisions. No applications, emails, or recruiter contact are submitted.
 - If a board fails, the script saves progress and continues with the others.
 
 ## Operational notes
 
-- Only four files: this instruction/config file, `job_search.py`, `jobs.csv`, and the generated `latest_report.md`.
+- Keep the engine small: config/instructions, `job_search.py`, `jobs.csv`, `latest_report.md`, one handoff helper, and the ignored browser profile. Avoid unnecessary extra files.
 - `jobs.csv` is UTF-8 with BOM so it opens in Excel. Empty/unknown fields use `unknown`.
 - `latest_report.md` is generated by the script on every save. Do not hand-edit it.
 - No database, web app, dashboard, API, Notion integration, agent swarm, extra modules, config files, prompts directory or log directory.
