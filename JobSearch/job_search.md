@@ -429,7 +429,14 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         ]
       },
       "access": "challenge_prone",
-      "handoff_enabled": true
+      "handoff_enabled": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ]
     },
     {
       "name": "CareerNova",
@@ -643,7 +650,14 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         ]
       },
       "access": "login_required",
-      "handoff_enabled": true
+      "handoff_enabled": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ]
     },
     {
       "name": "Malawi Living Hub",
@@ -672,7 +686,14 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         ]
       },
       "access": "challenge_prone",
-      "handoff_enabled": true
+      "handoff_enabled": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ]
     },
     {
       "name": "Indeed",
@@ -701,7 +722,14 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         ]
       },
       "access": "challenge_prone",
-      "handoff_enabled": true
+      "handoff_enabled": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ]
     },
     {
       "name": "Glassdoor",
@@ -730,7 +758,14 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         ]
       },
       "access": "login_required",
-      "handoff_enabled": true
+      "handoff_enabled": true,
+      "units": [
+        "lilongwe",
+        "blantyre",
+        "remote",
+        "hybrid_malawi",
+        "remote_any"
+      ]
     },
     {
       "name": "Google Jobs",
