@@ -1,16 +1,24 @@
 # Task Checklist: Location-First Discovery and On-Demand Drafts
 
-Audit date: 2026-11-28; rendering fix verified 2026-11-28. Legend: `[x]` completed with evidence, `[ ]` outstanding or blocked. Blockers are called out in the item notes.
+Audit date: 2026-11-28; rendering fix verified 2026-11-28; tailored one-off sample verified 2026-12-01; requirement-gated recalibration verified 2026-12-01. Legend: `[x]` completed with evidence, `[ ]` outstanding or blocked. Blockers are called out in the item notes.
 
 Planning changed no project files. The implemented scope is 15 boards: the original 11 plus UN & NGO Jobs, NGO Jobs in Africa, Impactpool Jobs and UNjobs.org. `unjobs.org` is enabled only as an explicit robots.txt exception and documented in its config `limitations`.
 
-Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-100 `strong`, 70-89 `review`, 50-69 `fair`, below 50 `poor`; generation briefs are limited to 90+ `strong` jobs; the 90+ ATS-style score applies to the tailored resume and is produced only during the on-demand writing step.
+Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-100 `strong`, 70-89 `review`, 50-69 `fair`, below 50 `poor`; generation briefs are limited to 90+ `strong` jobs with all mandatory requirements met; post-tailoring scoring uses the same requirement-gated reality score, not keyword overlap or an official ATS claim.
+
+## 2026-12-01 scoring recalibration addendum
+
+- [x] Added deterministic `reality_score_v1` rules to `JobSearch/job_search.md` and replaced overlap-led `score_record()` with requirement-by-requirement evidence.
+- [x] Added report-only `keyword_coverage`; it never adds points, changes a band or triggers a brief.
+- [x] Enforced caps: 69 for any mandatory gap, 49 for degree-field or core-domain-years gaps, 39 for two or more mandatory gaps. Synthetic boundary tests passed at 39/49/69/70/90; a fully evidenced synthetic role scored 93 with no cap.
+- [x] Rescored all 475 stored rows offline from stored descriptions only. Bands changed from poor 344 / fair 104 / review 27 / strong 0 to poor 411 / fair 64 / review 0 / strong 0. No briefs or drafts were generated.
+- [x] Retired the CARE one-off 89 and 73 scores. Its current reality score is 39 / poor with 8 mandatory gaps; the sample is a stress test, not a viable application.
 
 ## Audit summary
 
 **Completed:** config and discovery rewrite, all 15 board adapters, unit-aware scoring and bands, report rewrite, panel specification, 90+ brief writer, four-board addition, base-data refresh script, artifact-folder creator, workflow documentation, and the full engine run.
 
-**Outstanding:** final QA of a tailored document pair, and any on-demand writing. The report was reviewed by the user on 2026-11-28; the base-data language defect is fixed and a fixture rendered end-to-end to a one-page resume PDF. There are currently no strong jobs, so there are no briefs to select. Generated `jobs.csv` and `latest_report.md` are also still untracked in git.
+**Outstanding:** a live 90+ brief and human review of that brief. The report was reviewed by the user on 2026-11-28; the base-data language defect is fixed and a fixture rendered end-to-end to a one-page resume PDF. There are currently no strong jobs. The 2026-12-01 CARE one-off sample was a writing stress test; its former 89 and 73 scores are retired and its current requirement-gated score is 39 / poor. Generated `jobs.csv` and `latest_report.md` are still untracked in git.
 
 ## Phase 1: Config and data contract
 
@@ -95,15 +103,15 @@ Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-
   - [x] Fixture render produced resume HTML/PDF/DOCX/TXT and letter HTML/PDF/DOCX from base data only; no fabricated content inserted.
   - [x] Verify: `create_application.py <BRIEF.md> --render` succeeded in an isolated workspace; resume PDF is one page.
   - [x] Files: `resume_templates/create_application.py` plus the Task 12 fixes. Size M. Dep: Tasks 11-12.
-- [ ] **Task 14** Document the ad hoc LLM writing procedure and quality checklist. **Documentation and pipeline verified; tailored LLM sample still outstanding.**
+- [x] **Task 14** Document the ad hoc LLM writing procedure and quality checklist. **Documentation and pipeline verified; tailored one-off sample verified on 2026-12-01.**
   - [x] `resume_templates/README.md` and `PANEL-SPEC.md` cover the writing rules, 250-word limit, banned phrases, em-dash ban and no-fabrication rule.
-  - [ ] Verify: one end-to-end sample using only the documented procedure, including the ad hoc writing step; no 90+ brief exists to select.
-  - [ ] Files: `resume_templates/README.md`. Size S. Dep: Task 13.
+  - [x] Verify: one end-to-end sample using only the documented procedure, run on the 89-point CARE International Malawi role under a user-approved one-off exception. No live 90+ brief exists to select.
+  - [x] Files: `resume_templates/README.md`, `artifacts/2026-12-01_care-international-malawi_education-program-manager/`. Size S. Dep: Task 13.
 
 ### Checkpoint: Documents render correctly
-- [x] One fixture job produces a clean resume and cover letter end-to-end; resume PDF is one page. No real brief exists yet.
-- [ ] No banned phrases, no em dashes, letter at most 250 words. Checked on the fixture skeleton only; final tailored sample pending.
-- [ ] Every claim traces to the resume or the real job description. Final tailored sample pending.
+- [x] One fixture job produces a clean resume and cover letter end-to-end; resume PDF is one page. The 2026-12-01 tailored sample also renders both documents.
+- [x] No banned phrases, no em dashes, letter at most 250 words. Tailored sample: 235 body words in the source, 232 by PDF extraction; zero banned phrases and zero em dashes across PDF, DOCX and TXT.
+- [x] Every claim traces to the resume or the real job description. Evidence and gaps are recorded in the sample's `MATCH-NOTES.md`.
 
 ## Phase 6: Final verification
 
@@ -114,14 +122,15 @@ Resolved decisions: artifacts go to top-level `artifacts/<slug>/`; bands are 90-
 
 ## Outstanding work (next actions)
 
-1. Run the ad hoc writing step on a selected 90+ brief and QA the tailored pair: one-page resume PDF, letter at most 250 words, no banned phrases, no em dashes, no invented facts, and the three 90+ extras in `MATCH-NOTES.md`. There are no strong jobs, so this waits for a 90+ role or an explicit criteria change.
+1. A live 90+ brief and human review of that brief remain outstanding. The ad hoc writing step itself is proven: the 2026-12-01 one-off stress test produced a one-page resume, a 235-word letter, zero banned phrases, zero em dashes and traceable claims, but it is not a viable application under the current score. Run the same step for a 90+ role when one appears.
 2. Optional: commit the generated `JobSearch/jobs.csv` and `JobSearch/latest_report.md`, which are currently untracked.
-3. Optional, requires approval: manual URL intake, a hydration retry path for the 88 `pending_detail` rows, or scheduled repeat runs.
+3. Optional, requires approval: manual URL intake, a hydration retry path for the 77 `pending_detail` rows, or scheduled repeat runs.
 
 ## Standing rules for every task
 - No project files are modified while in Plan mode.
 - Never edit `template.html` or CSS.
 - Never fabricate numbers, facts, experience, skills, achievements, certifications or projects.
 - No applications, emails or recruiter contact are sent.
+- [x] **AI enhancement layer**: enabled via `ai_enhancement.enabled: true` in `job_search.md` CONFIG. `write_briefs` adds an `AI-Generated Narrative (report-only)` section with three prompt templates (resume narrative, talking points, cover-letter skeleton) to new briefs for 90+ strong roles with all mandatory requirements met. Prompt text only: no AI call, no draft, no change to reality score, bands, caps, mandatory status or brief eligibility. User guide in `resume_templates/README.md`; turn off by setting the flag to `false`.
 - robots.txt restrictions are respected; the `unjobs.org` exception is explicit and documented, not silent.
 - Each task ends in a working state with the listed verification run.

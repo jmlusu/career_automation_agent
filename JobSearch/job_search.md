@@ -26,11 +26,296 @@ The script searches every enabled board, normalises and deduplicates real vacanc
     "Project-based"
   ],
   "recency_days": 30,
+  "requirement_rules": {
+    "version": "reality_score_v1",
+    "description": "Deterministic requirement-gated score. Keyword overlap is report-only and never adds fit points.",
+    "weights": {
+      "mandatory": 70,
+      "desirable": 20,
+      "transferable": 10
+    },
+    "status_points": {
+      "met": 1.0,
+      "partial": 0.5,
+      "unmet": 0.0,
+      "unverified": 0.0
+    },
+    "caps": {
+      "any_mandatory_gap": 69,
+      "degree_or_core_years_unmet": 49,
+      "multiple_mandatory_gaps": 39,
+      "multiple_gap_count": 2
+    },
+    "section_headings": [
+      "qualifications and experience",
+      "qualifications/special skills",
+      "required qualifications",
+      "minimum qualifications",
+      "qualifications, experience and skills",
+      "qualifications and skills",
+      "qualifications",
+      "requirements",
+      "required skills",
+      "key requirements",
+      "minimum requirements",
+      "what you'll bring",
+      "what you will bring",
+      "who you are",
+      "experience and qualifications",
+      "education and experience",
+      "education and qualifications",
+      "person specification",
+      "selection criteria",
+      "essential criteria",
+      "desirable criteria",
+      "skills and experience",
+      "skills and qualifications",
+      "education",
+      "experience",
+      "technical skills",
+      "other requirements",
+      "core competencies"
+    ],
+    "stop_headings": [
+      "how to apply",
+      "method of application",
+      "application deadline",
+      "applications should",
+      "to apply",
+      "apply now",
+      "compensation",
+      "remuneration",
+      "benefits",
+      "additional information",
+      "other information",
+      "disclaimer",
+      "equal opportunity",
+      "equal employment",
+      "safeguarding",
+      "duties and responsibilities",
+      "key responsibilities",
+      "responsibilities",
+      "job overview",
+      "why join",
+      "terms and conditions",
+      "duration of assignment",
+      "contract details"
+    ],
+    "desirable_markers": [
+      "preferred",
+      "desirable",
+      "added advantage",
+      "added advantages",
+      "will be an advantage",
+      "strong asset",
+      "nice to have",
+      "bonus",
+      "plus"
+    ],
+    "mandatory_markers": [
+      "must",
+      "required",
+      "minimum",
+      "at least",
+      "essential",
+      "mandatory",
+      "shall",
+      "eligibility",
+      "eligible"
+    ],
+    "ignore_line_markers": [
+      "email:",
+      "closing date",
+      "applicants should",
+      "only shortlisted",
+      "submit your",
+      "application letters",
+      "detailed cv",
+      "self-declaration",
+      "code of behaviour",
+      "equal employment",
+      "zero tolerance"
+    ],
+    "degree_levels": {
+      "bachelor": ["bachelor", "bachelor's", "bachelors", "b.s.", "bs", "bsc", "undergraduate degree"],
+      "master": ["master", "master's", "masters", "m.s.", "ms", "msc", "graduate degree"],
+      "doctorate": ["phd", "ph.d.", "doctorate", "doctor of philosophy", "dphil"]
+    },
+    "degree_fields": {
+      "education": ["education", "education management", "educational leadership"],
+      "social science": ["social science", "social sciences"],
+      "international development": ["international development", "international relations", "development studies", "development management"],
+      "engineering": ["engineering", "chemical engineering", "civil engineering", "electrical engineering"],
+      "computer science": ["computer science"],
+      "information technology": ["information technology", "information technology management"],
+      "information systems": ["information systems", "information management"],
+      "data science": ["data science", "data analytics", "business analytics"],
+      "public health": ["public health", "mph"],
+      "health informatics": ["health informatics", "health information management"],
+      "epidemiology": ["epidemiology"],
+      "economics": ["economics"],
+      "statistics": ["statistics", "demography", "applied mathematics", "mathematics"],
+      "business administration": ["business administration", "mba"],
+      "public administration": ["public administration", "public policy"],
+      "project management": ["project management"],
+      "program management": ["program management", "programme management"],
+      "monitoring and evaluation": ["monitoring and evaluation", "monitoring, evaluation", "mel", "m&e"],
+      "development studies": ["development studies"],
+      "law": ["law", "legal studies"]
+    },
+    "related_field_markers": ["related field", "related discipline", "closely related", "or equivalent", "or relevant"],
+    "named_entities": {
+      "moest": {
+        "kind": "named_body",
+        "aliases": ["ministry of education (moest)", "ministry of education", "moest"]
+      },
+      "district_education_structures": {
+        "kind": "named_body",
+        "aliases": ["district education structures", "district-level education structures", "district education offices", "district councils"]
+      },
+      "government_of_malawi": {
+        "kind": "named_body",
+        "aliases": ["government of malawi", "malawi government", "ministry officials", "government institutions"]
+      },
+      "civil_society_organizations": {
+        "kind": "partnership",
+        "aliases": ["civil society organizations", "civil society organisations", "civil society", "csos", "cso"]
+      },
+      "community_based_organizations": {
+        "kind": "partnership",
+        "aliases": ["community-based organizations", "community based organizations", "community-based organisations", "cbos", "cbo"]
+      },
+      "development_partners": {
+        "kind": "partnership",
+        "aliases": ["development partners", "donor partners", "partner-funded", "donor-funded"]
+      },
+      "emis": {
+        "kind": "named_system",
+        "aliases": ["emis", "education management information system"]
+      },
+      "dhis2": {
+        "kind": "named_system",
+        "aliases": ["dhis2", "district health information management system"]
+      },
+      "ichis": {
+        "kind": "named_system",
+        "aliases": ["ichis", "integrated community health information system"]
+      },
+      "unicef": {
+        "kind": "named_body",
+        "aliases": ["unicef", "united nations children's fund"]
+      },
+      "who": {
+        "kind": "named_body",
+        "aliases": ["world health organization", "who"]
+      },
+      "ministry_of_health": {
+        "kind": "named_body",
+        "aliases": ["ministry of health", "ministry of health and sanitation", "moh"]
+      }
+    },
+    "domain_years": {
+      "donor_funded_development_projects": {
+        "aliases": ["donor-funded development projects", "donor funded development projects", "donor-funded development programmes", "development projects", "development programmes", "development programs"],
+        "concept_groups": [
+          ["donor-funded", "donor funded", "donor partners", "grant management", "donor reporting", "donor compliance"],
+          ["development projects", "development programmes", "development programs", "program management", "project management"]
+        ]
+      },
+      "education_programme_leadership": {
+        "aliases": ["large-scale education programs", "large-scale education programmes", "education programs", "education programmes", "education sector"],
+        "concept_groups": [
+          ["education program", "education programme", "accelerated education", "education sector", "education delivery", "education planning"],
+          ["large-scale", "national-scale", "multi-district", "six districts", "technical leadership", "program leadership"]
+        ]
+      },
+      "monitoring_evaluation": {
+        "aliases": ["monitoring and evaluation", "monitoring, evaluation", "m&e", "mel", "merl", "meal"],
+        "concept_groups": [
+          ["monitoring and evaluation", "monitoring, evaluation", "mel", "merl", "m&e", "meal"],
+          ["data collection", "indicators", "dashboards", "reporting", "results frameworks"]
+        ]
+      },
+      "data_architecture": {
+        "aliases": ["data architecture", "enterprise data architecture", "data platforms", "data systems"],
+        "concept_groups": [
+          ["data architecture", "enterprise data architecture", "data platforms", "data systems", "data management"],
+          ["integration", "etl", "data governance", "analytics", "business intelligence"]
+        ]
+      },
+      "digital_health": {
+        "aliases": ["digital health", "health information systems", "health informatics", "hmis"],
+        "concept_groups": [
+          ["digital health", "health information systems", "ichis", "dhis2", "hmis"],
+          ["national", "community health", "health reporting", "public health"]
+        ]
+      },
+      "program_project_management": {
+        "aliases": ["program management", "programme management", "project management", "portfolio management"],
+        "concept_groups": [
+          ["program management", "programme management", "project management", "portfolio management", "pmo"],
+          ["roadmap", "implementation", "delivery", "budget", "stakeholder"]
+        ]
+      },
+      "public_sector_government": {
+        "aliases": ["public sector", "government", "government institutions", "local authorities"],
+        "concept_groups": [
+          ["public sector", "government", "ministry officials", "government stakeholders"],
+          ["policy", "public service", "implementation", "stakeholder"]
+        ]
+      }
+    },
+    "work_authorization_markers": [
+      "work authorization",
+      "work authorisation",
+      "eligible to work",
+      "eligibility to work",
+      "citizenship",
+      "citizen of",
+      "visa sponsorship",
+      "security clearance"
+    ],
+    "team_markers": ["supervis", "mentor", "multidisciplinary", "cross-functional team", "team leadership", "manage a team", "managed and mentored"],
+    "fact_groups": {
+      "data driven decision making": ["data driven decision making", "data driven public health decision making", "evidence based decision making", "evidence based decisions", "decision support", "actionable insights"],
+      "education sector planning processes": ["education sector planning", "education planning", "education sector"],
+      "leadership": ["leadership", "team leadership", "program leadership", "technology leadership"],
+      "project management": ["project management", "program and project management"],
+      "program management": ["program management", "programme management", "program and project management"],
+      "education management": ["education management", "education program management", "education programme management"],
+      "monitoring and evaluation": ["monitoring and evaluation", "monitoring evaluation", "monitoring evaluation and learning", "merl", "m&e"]
+    },
+    "transferable_evidence": {
+      "program_delivery": {
+        "job_terms": ["program management", "programme management", "project management", "implementation", "delivery", "roadmap", "work plan"],
+        "resume_terms": ["program and project management", "program management", "project management", "delivery plans", "roadmap priorities", "technology integration workstreams"]
+      },
+      "mel_and_data_systems": {
+        "job_terms": ["monitoring", "evaluation", "mel", "merl", "data", "reporting", "indicators", "dashboards"],
+        "resume_terms": ["monitoring, evaluation and learning (merl)", "enterprise data architecture", "management information systems", "kpi reporting", "data collection tools"]
+      },
+      "government_and_donor_engagement": {
+        "job_terms": ["government", "ministry", "donor", "stakeholder", "partners"],
+        "resume_terms": ["coordinated ministry officials", "donor partners", "government stakeholders", "executive stakeholder engagement", "development stakeholders"]
+      },
+      "team_capacity_building": {
+        "job_terms": ["supervis", "mentor", "team", "capacity", "capacity building"],
+        "resume_terms": ["managed and mentored software engineers", "cross-functional teams", "capacity development", "team of five researchers"]
+      },
+      "evidence_based_decisions": {
+        "job_terms": ["evidence-based", "data-driven", "decision-making", "learning", "adaptation"],
+        "resume_terms": ["evidence-based decisions", "data-driven public health decision-making", "decision support", "program objectives"]
+      }
+    }
+  },
   "limits": {
     "max_pages_per_query": 1,
     "max_details_per_board": 20,
     "delay_seconds": 1.5,
     "timeout_seconds": 35
+  },
+  "ai_enhancement": {
+    "enabled": true
   },
   "boards": [
     {
@@ -3089,22 +3374,23 @@ The script searches every enabled board, normalises and deduplicates real vacanc
 - Deduplicate in this order: canonical URL → source vacancy ID → normalised company + title + location → description prefix. Keep one record and note other sources.
 - Keep direct vacancy links, never replace them with search-result URLs.
 
-## Resume scoring methodology
+## Requirement-gated scoring methodology
 
-The master resume is the **only** source of candidate evidence and is strictly read-only. Total = 100:
+The master resume is the **only** source of candidate evidence and is strictly read-only. `match_score` is a deterministic requirement-gated reality score out of 100. It is built only from requirement statements parsed from the real stored description and exact resume facts, using the rules in `requirement_rules` above. No LLM provider is used in the engine.
 
-| Category | Weight |
+| Component | Weight |
 |---|---:|
-| Technical skills and capabilities | 30 |
-| Experience and seniority | 20 |
-| Responsibilities | 20 |
-| Domain and industry experience | 10 |
-| Education and qualifications | 10 |
-| Location, remote eligibility and practical compatibility | 10 |
+| Mandatory requirements | 70 |
+| Desirable requirements | 20 |
+| Transferable evidence | 10 |
 
-Rules: credit a capability only when it is present in **both** the real vacancy text and the resume; never credit a skill merely because the vacancy asks for it; distinguish mandatory from preferred requirements; record demonstrated qualifications and missing or unverified ones; explain the score in `match_summary`; never call it an official ATS score.
+Statuses are `met`, `partial`, `unmet` and `unverified`. The engine checks degree level and field, named bodies such as MoEST, named systems such as EMIS, certifications, team leadership and exact domain years. Each reported item carries the advert quote, the resume fact and the status. `missing_requirements` is never softened to “none identified” when a parsed mandatory gap exists; if too few structured requirements were available, the record says so explicitly.
 
-Recommendations: `80-100` → `Strong Match - Pursue`; `70-79` → `Review`; `50-69` → `Low Match`; `0-49` → `Very Low Match - Review Only`. Labels are heuristic and never remove a vacancy from `jobs.csv` or suppress discovery/reporting. Vacancies scoring 80+ are highlighted in the report. Vacancies with no usable description stay unscored — no invented scores. Stored records are rescored on every normal run so updated vocabulary and rules apply to them. Unfamiliar technologies, degrees, credentials and tools are reported as unverified gaps and never reduce a score or reject a vacancy; missing credentials are not treated as mandatory disqualifiers.
+Hard caps override the raw component score: any mandatory gap caps at 69; an unmet degree field or core domain years caps at 49; two or more mandatory gaps cap at 39. Fewer than two structured requirements also caps at 69 because fit cannot be verified honestly.
+
+Bands and recommendations: `90-100` → `strong` / `Strong Match - Pursue`; `70-89` → `review` / `Review`; `50-69` → `fair` / `Fair Match`; below `50` → `poor` / `Poor Fit`. Generation briefs are written only for strong roles with all mandatory requirements met. No resume or cover-letter draft is generated during discovery. Vacancies with no usable description stay unscored. Stored records are rescored on every normal run so the rules apply to all rows.
+
+`keyword_coverage` is report-only overlap between vacancy and resume vocabulary. It never adds points, changes a band, triggers a brief or implies hands-on expertise. Scores are reproducible review signals, not official ATS scores, and never remove a vacancy from `jobs.csv` or suppress discovery/reporting.
 
 ## Browser execution
 

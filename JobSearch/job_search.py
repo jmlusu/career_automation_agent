@@ -44,10 +44,12 @@ FIELDS = [
     "search_keyword", "search_location", "search_unit", "units_seen", "date_discovered", "last_seen",
     "status", "match_band", "brief_path", "document_status",
     "match_score", "match_summary", "matched_qualifications", "missing_requirements",
-    "recommendation", "duplicate_sources",
+    "recommendation", "duplicate_sources", "keyword_coverage", "mandatory_status",
+    "mandatory_gap_count", "cap_applied", "score_basis",
 ]
 SCORE_FIELDS = ["match_score", "match_summary", "matched_qualifications",
-                "missing_requirements", "recommendation"]
+                "missing_requirements", "recommendation", "keyword_coverage",
+                "mandatory_status", "mandatory_gap_count", "cap_applied", "score_basis"]
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
@@ -58,10 +60,16 @@ SYNONYMS = {}
 EXTRA_TECH = {}
 NEGATIVE_TERMS = []
 NEGATIVE_GROUPS = {}
+REQUIREMENT_RULES = {}
+
+# AI enhancement layer: when enabled, adds a narrative section to generation briefs
+# for 90+ strong jobs. Runs only during on-demand writing (write_briefs), not during
+# discovery or rescore. Controllable via job_search.md: "ai_enhancement.enabled".
+AI_ENHANCEMENT_ENABLED = False
 
 
 def configure_profile(cfg):
-    global SYNONYMS, EXTRA_TECH, NEGATIVE_TERMS, NEGATIVE_GROUPS
+    global SYNONYMS, EXTRA_TECH, NEGATIVE_TERMS, NEGATIVE_GROUPS, REQUIREMENT_RULES
     prof = cfg.get("profile", {})
     SYNONYMS = {k.lower(): [s.lower() for s in v]
                 for k, v in prof.get("synonyms", {}).items()}
@@ -76,6 +84,7 @@ def configure_profile(cfg):
     NEGATIVE_GROUPS = {k: [t.lower() for t in v]
                        for k, v in prof.get("negative_keywords", {}).items()}
     NEGATIVE_TERMS = [t for values in NEGATIVE_GROUPS.values() for t in values]
+    REQUIREMENT_RULES = cfg.get("requirement_rules", {})
 
 
 def norm_phrase(text):
@@ -526,13 +535,6 @@ def matched(vocab, job_text, resume_text):
     return [t for t in vocab if present(t, job_text) and present(t, resume_text)]
 
 
-def mandatory_sentences(desc):
-    parts = re.split(r"\b(?:requirements|qualifications|required skills|what you.ll bring|who you are|minimum qualifications)\b", desc, flags=re.I)
-    body = parts[1] if len(parts) > 1 else desc
-    return [s.strip()[:220] for s in re.split(r"(?<=[.!?])\s+|\n+", body)
-            if re.search(r"\bmust\b|\brequired\b|\bminimum\b|\bat least\b|\bessential\b", s, re.I)]
-
-
 def location_score(rec):
     cat, points = location_category(rec)
     notes = {
@@ -556,7 +558,7 @@ def location_score(rec):
 
 
 def band_for_score(total: int) -> str:
-    """Map a 0-100 discovery score to its reporting band."""
+    """Map a 0-100 reality score to its reporting band."""
     if total >= 90:
         return "strong"
     if total >= 70:
@@ -564,6 +566,584 @@ def band_for_score(total: int) -> str:
     if total >= 50:
         return "fair"
     return "poor"
+
+
+# ---------------------------------------------------------------- requirement-gated scoring
+
+WORD_NUMBERS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "fifteen": 15, "twenty": 20,
+}
+
+
+def rule(section, default=None):
+    if default is None:
+        default = {}
+    return REQUIREMENT_RULES.get(section, default)
+
+
+def alias_present(alias, text):
+    """Whole-phrase check used for specific facts, not broad token overlap."""
+    if not alias or not text:
+        return False
+    alias = alias.lower()
+    return bool(_term_pattern(alias).search(text)) or present(alias, text)
+
+
+def any_alias_present(aliases, text):
+    return any(alias_present(a, text) for a in aliases)
+
+
+def parse_years(text):
+    m = re.search(
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+        r"fifteen|twenty|\d{1,2})\+?\s*(?:\(\s*(\d{1,2})\s*\))?\s*years?\b",
+        text or "", re.I)
+    if not m:
+        return None
+    if m.group(2):
+        return int(m.group(2))
+    word = m.group(1).lower()
+    return int(word) if word.isdigit() else WORD_NUMBERS.get(word)
+
+
+def split_sentences(text):
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text or "")
+            if s.strip()]
+
+
+def split_compound(text):
+    """Split distinct requirements, but keep alternative lists together."""
+    parts = [p for original in [text] for p in re.split(
+        r",\s+(?=with\s+at least\b)|;\s+(?=at least\b)|\.\s+(?=At least\s+\d)",
+        original) if p.strip()]
+    team_markers = rule("team_markers", [])
+    out = []
+    for part in parts:
+        low = part.lower()
+        if any(m in low for m in team_markers) or " or " in low:
+            out.append(part)
+            continue
+        m = re.match(r"^(.*?\bwith\b)\s+(.+?)(?:\.|$)", part, re.I)
+        if m and "," in m.group(2) and " and " in m.group(2).lower():
+            prefix, rest = m.group(1), m.group(2)
+            pieces = [p.strip() for p in re.split(r",\s+and\s+|,\s+", rest) if p.strip()]
+            out.extend(f"{prefix} {p}." for p in pieces)
+        else:
+            out.append(part)
+    return out
+
+
+def resume_sections(resume_text):
+    sections, current, buf = {}, "header", []
+    for line in (resume_text or "").splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line.strip(), re.I)
+        if m:
+            sections[current] = "\n".join(buf)
+            current = norm_phrase(m.group(1))
+            buf = []
+        else:
+            buf.append(line)
+    sections[current] = "\n".join(buf)
+    return sections
+
+
+def parse_date_token(token):
+    token = (token or "").strip().lower()
+    if token in ("present", "current", "now"):
+        return datetime.strptime(TODAY, "%Y-%m-%d").date()
+    m = re.search(r"([a-z]+)\s+(\d{4})", token)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m.group(1)} 1 {m.group(2)}", "%B %d %Y").date()
+    except ValueError:
+        try:
+            return datetime.strptime(f"{m.group(1)} 1 {m.group(2)}", "%b %d %Y").date()
+        except ValueError:
+            return None
+
+
+def parse_roles(experience_text):
+    roles = []
+    for block in re.split(r"(?m)^###\s+", experience_text or "")[1:]:
+        lines = [l.strip() for l in block.splitlines() if l.strip()]
+        if not lines:
+            continue
+        title = lines[0]
+        company_line = next((l for l in lines if l.startswith("**") and "|" in l), "")
+        dates = re.search(
+            r"((?:[A-Za-z]+\s+\d{4}|Present|Current))\s*[–—-]\s*"
+            r"((?:[A-Za-z]+\s+\d{4}|Present|Current))", company_line, re.I)
+        start = parse_date_token(dates.group(1)) if dates else None
+        end = parse_date_token(dates.group(2)) if dates else None
+        roles.append({
+            "title": title,
+            "text": block.lower(),
+            "start": start,
+            "end": end,
+        })
+    return roles
+
+
+def merged_years(roles):
+    intervals = []
+    for role in roles:
+        start, end = role.get("start"), role.get("end")
+        if start and end and start <= end:
+            intervals.append((start, end))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    total_days = 0
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total_days += (cur_end - cur_start).days + 1
+            cur_start, cur_end = start, end
+    total_days += (cur_end - cur_start).days + 1
+    return round(total_days / 365.25, 2)
+
+
+def parse_degree_facts(education_text):
+    facts = []
+    levels = rule("degree_levels", {})
+    for line in (education_text or "").splitlines():
+        low = line.lower()
+        if not re.search(r"\b(?:bachelor|master|m\.s\.|b\.s\.|phd|doctorate|doctor|diploma|associate)\b", low):
+            continue
+        level = next((name for name, aliases in levels.items()
+                      if any_alias_present(aliases, low)), "unknown")
+        field = ""
+        m = re.search(r",\s*([^|*\n]+)", line)
+        if m:
+            field = clean(m.group(1))
+        else:
+            field = clean(re.sub(
+                r"^(?:\*\*)?(?:Bachelor|Master|M\.S\.|B\.S\.|PhD|Doctorate|Associate|Diploma)[^,]*,?\s*",
+                "", line, flags=re.I))
+        if field:
+            facts.append({"level": level, "field": norm_phrase(field),
+                          "quote": clean(line)[:200]})
+    return facts
+
+
+def build_resume_evidence(resume_text):
+    sections = resume_sections(resume_text)
+
+    def section(prefix):
+        return "\n".join(v for k, v in sections.items() if k.startswith(prefix))
+
+    work = section("professional experience")
+    education = section("education")
+    certifications = section("certifications")
+    technical = section("technical skills")
+    competencies = section("core competencies")
+    appendix = section("appendix")
+    non_keyword = "\n".join(v for k, v in sections.items() if not k.startswith("appendix"))
+    return {
+        "work_text": work.lower(),
+        "education_text": education.lower(),
+        "certification_text": certifications.lower(),
+        "technical_text": technical.lower(),
+        "competency_text": competencies.lower(),
+        "non_keyword_text": non_keyword.lower(),
+        "roles": parse_roles(work),
+        "degree_facts": parse_degree_facts(education),
+    }
+
+
+def heading_match(line, headings):
+    raw = clean(line).strip().strip(":- ")
+    if len(raw) > 80 or (raw.endswith(".") and len(raw) > 40):
+        return False
+    low = raw.lower()
+    norm = norm_phrase(raw)
+    for h in headings:
+        hn = norm_phrase(h)
+        if norm == hn or norm.startswith(hn + " "):
+            return True
+        if re.match(r"^" + re.escape(h.lower()) + r"\s*[:/–—-]", low):
+            return True
+        if re.match(r"^" + re.escape(hn) + r"\s*[:/–—-]", norm):
+            return True
+    return False
+
+
+def extract_requirements_section(desc):
+    starts = [norm_phrase(h) for h in rule("section_headings", [])]
+    stops = [norm_phrase(h) for h in rule("stop_headings", [])]
+    lines = (desc or "").splitlines()
+    start_line, prefix = None, ""
+    for i, line in enumerate(lines):
+        if not heading_match(line, rule("section_headings", [])):
+            continue
+        pieces = re.split(r"(?::| – | — )\s*", clean(line).strip(), maxsplit=1)
+        if len(pieces) == 2 and pieces[1].strip():
+            start_line, prefix = i, pieces[1].strip()
+        else:
+            start_line = i + 1
+        break
+    if start_line is None:
+        for h in starts:
+            m = re.search(r"(?:^|\n)\s*" + re.escape(h) + r"\s*[:/–—-]\s*(.+)",
+                          desc or "", re.I)
+            if m:
+                return m.group(1).strip()[:6000]
+        return ""
+    body, context = [], ""
+    if prefix:
+        body.append(prefix)
+    for line in lines[start_line:]:
+        if heading_match(line, rule("stop_headings", [])):
+            break
+        if heading_match(line, rule("section_headings", [])):
+            low = line.lower()
+            context = "Preferred Qualifications" if (
+                "preferred" in low or "desirable" in low) else ""
+            continue
+        body.append(f"{context} {clean(line)}".strip())
+    return "\n".join(body)
+
+
+def requirement_items(desc):
+    body = extract_requirements_section(desc)
+    if not body:
+        body = "\n".join(line for line in (desc or "").splitlines()
+                         if len(clean(line)) > 30 and re.search(
+                             r"\b(?:must|required|minimum|at least|essential|eligible)\b",
+                             line, re.I))
+    ignore = rule("ignore_line_markers", [])
+    items = []
+    for line in body.splitlines():
+        raw = clean(line).strip(" •-*")
+        if len(raw) < 12 or any(m in raw.lower() for m in ignore):
+            continue
+        for sentence in split_sentences(raw):
+            for piece in split_compound(sentence):
+                piece = clean(piece).strip(" .;:")
+                if len(piece) >= 12 and not any(m in piece.lower() for m in ignore):
+                    items.append(piece[:400])
+    return items
+
+
+def extract_degree_field(text):
+    m = re.search(r"\b(?:degree|qualification)\s+(?:in|of)\s+(.+)", text, re.I)
+    if not m:
+        m = re.search(r"\b(?:bachelor|master|msc|bsc|phd|doctorate|diploma)[^.]*\bin\s+(.+)",
+                      text, re.I)
+    if not m:
+        return ""
+    field = re.split(r"\b(?:with|from|at|will be|such as|who)\b", m.group(1),
+                     flags=re.I)[0]
+    return clean(field.strip(" .,;:"))
+
+
+def classify_requirement(text):
+    low = text.lower()
+    desirable = any(m in low for m in rule("desirable_markers", []))
+    item = {
+        "quote": clean(text)[:220],
+        "priority": "desirable" if desirable else "mandatory",
+        "kind": "statement",
+        "aliases": [],
+        "levels": [],
+        "years": None,
+        "degree_field": "",
+    }
+
+    if any_alias_present(rule("work_authorization_markers", []), low):
+        item["kind"] = "work_authorization"
+        return item
+
+    has_credential_word = re.search(
+        r"\b(?:bachelor|master|msc|bsc|m\.s\.|b\.s\.|phd|doctorate|degree|diploma)\b", low)
+    if has_credential_word and not re.search(r"\b(?:certificate|certification)\b", low):
+        item["kind"] = "degree"
+        item["levels"] = [name for name, aliases in rule("degree_levels", {}).items()
+                          if any_alias_present(aliases, low)]
+        field_text = extract_degree_field(text)
+        item["degree_field"] = field_text
+        aliases = []
+        for canonical, terms in rule("degree_fields", {}).items():
+            if any_alias_present(terms, field_text):
+                aliases.append(canonical)
+        if not aliases and field_text:
+            aliases = [norm_phrase(re.split(r",|\bor\b", field_text)[0])]
+        item["aliases"] = aliases
+        return item
+
+    if re.search(r"\b(?:certification|certificate|registration|licen[cs]e|accreditation)\b", low) \
+            or "training in" in low:
+        item["kind"] = "certification"
+        m = re.search(r"\b(?:in|on)\s+(.+)", text, re.I)
+        source = m.group(1) if m else text
+        source = re.split(r"\b(?:will be|is|are)\b", source, flags=re.I)[0]
+        item["aliases"] = [norm_phrase(p) for p in re.split(
+            r",\s+and\s+|,\s+|\bor\b", source, flags=re.I) if p.strip()]
+        return item
+
+    years = parse_years(text)
+    if years:
+        item["years"] = years
+        item["kind"] = "domain_years"
+        matched_domains = [name for name, spec in rule("domain_years", {}).items()
+                           if any_alias_present(spec.get("aliases", []), low)]
+        if not matched_domains:
+            matched_domains = [name for name, spec in rule("named_entities", {}).items()
+                               if any_alias_present(spec.get("aliases", []), low)]
+        if matched_domains:
+            item["aliases"] = matched_domains
+        else:
+            phrase = re.search(r"\b(?:in|with|of)\s+(.+)", text, re.I)
+            raw = phrase.group(1) if phrase else text
+            raw = re.split(r"\b(?:will be|is|are)\b", raw, flags=re.I)[0]
+            item["aliases"] = [norm_phrase(re.split(
+                r",\s+and\s+|,\s+|\bor\b", raw, flags=re.I)[0])]
+        return item
+
+    named = []
+    for name, spec in rule("named_entities", {}).items():
+        if any_alias_present(spec.get("aliases", []), low):
+            named.append((name, spec.get("kind", "named_body")))
+    if named:
+        item["kind"] = named[0][1]
+        item["aliases"] = [n for n, _ in named]
+        return item
+
+    if any(m in low for m in rule("team_markers", [])):
+        item["kind"] = "team_leadership"
+        return item
+
+    if re.search(r"\b(?:partnership|collaborat\w*|liais\w*)\b", low):
+        item["kind"] = "partnership"
+        return item
+
+    m = re.search(
+        r"\b(?:experience|proficien\w*|knowledge|skills?|competence|familiarity)\s+"
+        r"(?:in|with|of|as)\s+(.+)", text, re.I)
+    if m:
+        item["kind"] = "experience"
+        raw = re.split(r"\b(?:will be|is|are)\b", m.group(1), flags=re.I)[0]
+        item["aliases"] = [norm_phrase(re.split(
+            r",\s+and\s+|,\s+|\bor\b", raw, flags=re.I)[0])]
+    return item
+
+
+def first_fact_line(text, aliases, fallback=""):
+    for line in (text or "").splitlines():
+        if any_alias_present(aliases, line) or (fallback and fallback in line.lower()):
+            return clean(line)[:220]
+    return ""
+
+
+def expanded_evidence_aliases(aliases):
+    entities = rule("named_entities", {})
+    fact_groups = rule("fact_groups", {})
+    out = []
+    for alias in aliases:
+        if alias in entities:
+            out.extend(entities[alias].get("aliases", []))
+        elif alias in fact_groups:
+            out.extend(fact_groups[alias])
+        else:
+            out.append(alias)
+    return list(dict.fromkeys(out))
+
+
+def domain_role_years(item, evidence):
+    aliases = item.get("aliases", [])
+    specs = rule("domain_years", {})
+    if aliases and aliases[0] in specs:
+        spec = specs[aliases[0]]
+        groups = spec.get("concept_groups", [])
+        roles = [r for r in evidence["roles"]
+                 if all(any_alias_present(group, r["text"]) for group in groups if group)]
+        aliases = expanded_evidence_aliases(spec.get("aliases", []) + [
+            term for group in groups for term in group])
+    else:
+        aliases = expanded_evidence_aliases(aliases)
+        roles = [r for r in evidence["roles"] if any_alias_present(aliases, r["text"])]
+    return merged_years(roles), first_fact_line(
+        "\n".join(r["text"] for r in roles), aliases)
+
+
+def judge_requirement(item, evidence):
+    kind = item["kind"]
+    aliases = item.get("aliases", [])
+    status, fact, note = "unverified", "", ""
+
+    if kind == "degree":
+        field_aliases = aliases
+        level_ok = not item["levels"]
+        field_ok = bool(field_aliases) and any_alias_present(
+            field_aliases, " ".join(f["field"] for f in evidence["degree_facts"]))
+        matched = []
+        for fact_row in evidence["degree_facts"]:
+            this_level = level_ok or fact_row["level"] in item["levels"]
+            this_field = any_alias_present(field_aliases, fact_row["field"])
+            if this_level and this_field:
+                matched.append(fact_row)
+        if matched:
+            status, fact = "met", matched[0]["quote"]
+        elif field_ok:
+            status = "partial"
+            note = "degree field evidenced at a different level"
+            fact = first_fact_line(evidence["education_text"], field_aliases)
+        else:
+            status = "unmet"
+            note = "required degree field not evidenced in the education section"
+            item["degree_field_unmet"] = True
+            fact = "; ".join(f["quote"] for f in evidence["degree_facts"]) or ""
+
+    elif kind == "certification":
+        if any_alias_present(aliases, evidence["certification_text"]):
+            status, fact = "met", first_fact_line(evidence["certification_text"], aliases)
+        elif any_alias_present(aliases, evidence["work_text"]):
+            status = "partial"
+            fact = first_fact_line(evidence["work_text"], aliases)
+            note = "experience evidenced, formal credential not"
+        else:
+            status, note = "unmet", "no matching certification or training evidenced"
+
+    elif kind in ("named_body", "named_system", "partnership", "team_leadership"):
+        search_aliases = expanded_evidence_aliases(aliases) if aliases else rule("team_markers", [])
+        if any_alias_present(search_aliases, evidence["work_text"]):
+            status, fact = "met", first_fact_line(evidence["work_text"], search_aliases)
+        elif any_alias_present(search_aliases, evidence["non_keyword_text"]):
+            status = "partial"
+            fact = first_fact_line(evidence["non_keyword_text"], search_aliases)
+            note = "evidenced outside work experience"
+        else:
+            status, note = "unmet", "no matching work-experience fact evidenced"
+
+    elif kind == "domain_years":
+        role_years, fact = domain_role_years(item, evidence)
+        required = item.get("years") or 0
+        if required and role_years >= required:
+            status = "met"
+            note = f"{role_years:g} role years evidenced"
+        elif role_years > 0:
+            status = "partial"
+            note = f"{role_years:g} role years evidenced against {required} required"
+            item["core_domain_years_unmet"] = True
+        else:
+            status = "unmet"
+            note = "no role years evidenced in this domain"
+            item["core_domain_years_unmet"] = True
+
+    elif kind == "work_authorization":
+        low = item["quote"].lower()
+        if ("u.s." in low or "usa" in low or "united states" in low) \
+                and any_alias_present(["permanent resident", "u.s. permanent resident"],
+                                      evidence["non_keyword_text"]):
+            status = "met"
+            fact = first_fact_line(evidence["non_keyword_text"], ["permanent resident"])
+        elif "malawi" in low and any_alias_present(
+                ["lilongwe, malawi", "malawi"], evidence["non_keyword_text"]):
+            status = "met"
+            fact = first_fact_line(evidence["non_keyword_text"], ["malawi"])
+        else:
+            status, note = "unverified", "work authorization not evidenced"
+
+    elif kind in ("experience", "statement"):
+        search_aliases = expanded_evidence_aliases(aliases)
+        if search_aliases and any_alias_present(search_aliases, evidence["work_text"]):
+            status, fact = "met", first_fact_line(evidence["work_text"], search_aliases)
+        elif search_aliases and any_alias_present(search_aliases, evidence["non_keyword_text"]):
+            status = "partial"
+            fact = first_fact_line(evidence["non_keyword_text"], search_aliases)
+            note = "evidenced outside work experience"
+        else:
+            status, note = "unmet", "no specific resume fact evidences this statement"
+
+    item["status"] = status
+    item["resume_fact"] = fact or "no matching resume fact"
+    item["note"] = note
+    return item
+
+
+def location_requirement(row, evidence):
+    score, note = location_score(row)
+    category, _ = location_category(row)
+    if score >= 9:
+        status = "met"
+        fact = first_fact_line(evidence["non_keyword_text"], ["lilongwe, malawi", "malawi"])
+    elif score == 5:
+        status = "unverified"
+        fact = first_fact_line(evidence["non_keyword_text"], ["permanent resident"])
+    else:
+        status = "unmet"
+        fact = "no matching Malawi eligibility or location evidence"
+    return {
+        "id": "M-LOC",
+        "quote": f"Location: {row.get('location','unknown')}. {note}",
+        "priority": "mandatory",
+        "kind": "location",
+        "status": status,
+        "resume_fact": fact or "no matching resume fact",
+        "note": category,
+        "aliases": [],
+    }
+
+
+def keyword_coverage(row, resume_text):
+    job_text = (f"{row.get('job_title','')} {row.get('description','')} "
+                f"{row.get('requirements','')}").lower()
+    terms = list(dict.fromkeys(list(TECH) + list(EXTRA_TECH) + DOMAIN))
+    hits = [t for t in terms if present(t, job_text) and present(t, resume_text)]
+    pct = round(100 * len(hits) / len(terms), 1) if terms else 0
+    return f"{len(hits)}/{len(terms)} terms ({pct}%)", hits
+
+
+def transferable_evidence(row, evidence):
+    job_text = (f"{row.get('job_title','')} {row.get('description','')} "
+                f"{row.get('requirements','')}").lower()
+    specs = rule("transferable_evidence", {})
+    met = [name for name, spec in specs.items()
+           if any_alias_present(spec.get("job_terms", []), job_text)
+           and any_alias_present(spec.get("resume_terms", []), evidence["work_text"])]
+    return met, list(specs)
+
+
+def apply_caps(raw, items, requirement_count):
+    caps = []
+    cfg = rule("caps", {})
+    gaps = [i for i in items if i.get("priority") == "mandatory"
+            and i.get("status") in ("partial", "unmet", "unverified")]
+    degree_gap = any(i.get("kind") == "degree" and i.get("degree_field_unmet")
+                     for i in gaps)
+    core_gap = any(i.get("kind") == "domain_years" and i.get("core_domain_years_unmet")
+                   for i in gaps)
+    if gaps:
+        caps.append((int(cfg.get("any_mandatory_gap", 69)),
+                     "at least one mandatory requirement is not fully evidenced"))
+    if degree_gap:
+        caps.append((int(cfg.get("degree_or_core_years_unmet", 49)),
+                     "required degree field not evidenced"))
+    if core_gap:
+        caps.append((int(cfg.get("degree_or_core_years_unmet", 49)),
+                     "core domain years not fully evidenced"))
+    if len(gaps) >= int(cfg.get("multiple_gap_count", 2)):
+        caps.append((int(cfg.get("multiple_mandatory_gaps", 39)),
+                     f"{len(gaps)} mandatory requirements are not fully evidenced"))
+    if requirement_count < 2:
+        caps.append((int(cfg.get("any_mandatory_gap", 69)),
+                     "fewer than two structured requirements were available"))
+    if not caps:
+        return raw, "none"
+    cap, reason = min(caps, key=lambda c: c[0])
+    return min(raw, cap), f"{cap} ({reason})"
+
+
+def format_requirement(item):
+    label = "M" if item.get("priority") == "mandatory" else "D"
+    return (f"[{label} {item.get('id','?')} {item.get('status','unverified')}] "
+            f"\"{item.get('quote','')}\" -> {item.get('resume_fact','')}"
+            + (f" ({item['note']})" if item.get("note") else ""))
 
 
 def score_record(row, resume_text):
@@ -574,92 +1154,97 @@ def score_record(row, resume_text):
             "match_summary": "Not scored: description too short to evaluate honestly.",
             "matched_qualifications": "unknown", "missing_requirements": "unknown",
             "recommendation": "unknown", "match_band": "poor",
+            "keyword_coverage": "unknown", "mandatory_status": "unknown",
+            "mandatory_gap_count": "unknown", "cap_applied": "not_scored",
+            "score_basis": "requirement_gated_v1",
         })
         return
-    text = f"{row.get('job_title','')} {desc} {row.get('requirements','')}".lower()
-    vocab = {**TECH, **EXTRA_TECH}
-    tech_hits = matched(vocab, text, resume_text)
-    tech = min(30, sum(vocab[t] for t in tech_hits))
-    head = f"{row.get('job_title','')} {desc}".lower()
-    senior = [t for t in SENIORITY if present(t, head) and present(t, resume_text)]
-    exp = min(20, sum(SENIORITY[t] for t in senior))
-    years = re.search(r"(\d{1,2})\+?\s*years", desc, re.I)
-    if years and int(years.group(1)) <= 20 and "20+ years" in resume_text:
-        exp = min(20, exp + 3)
-    resp = min(20, len(matched(RESPONSIBILITY, text, resume_text)) * 2)
-    domain_hits = matched(DOMAIN, text, resume_text)
-    domain = min(10, len(domain_hits) * 2)
-    # Education is heuristic recognition, not a gate. An unlisted or unheld
-    # credential is reported as unverified below; it never zeroes the score.
-    needs_credential = bool(re.search(
-        r"\b(?:bachelor|master|msc|m\.s|bsc|ba|mba|mph|mpa|phd|doctorate|degree|"
-        r"diploma|certificate|certification|professional qualification)\b", text, re.I))
-    edu_hits = [t for t in DEGREE_TERMS if present(t, text) and present(t, resume_text)]
-    edu = 6 if needs_credential else 4
-    if edu_hits:
-        edu = min(10, edu + 3)
-    edu_gap = None
-    if re.search(r"\b(?:phd|doctorate|doctor of philosophy)\b[^.]{0,80}"
-                 r"\b(?:required|must|minimum|essential)\b", text, re.I) and not any(
-            present(t, resume_text) for t in ("phd", "doctorate", "doctor of philosophy")):
-        edu_gap = "unverified credential: doctoral requirement not evidenced in resume"
-    loc, loc_note = location_score(row)
-    total = tech + exp + resp + domain + edu + loc
 
-    gaps = [edu_gap] if edu_gap else []
-    for s in mandatory_sentences(desc):
-        sl = s.lower()
-        for t in GAP_VOCAB:
-            if present(t, sl) and not present(t, resume_text):
-                label = ("unverified credential/eligibility" if t in CREDENTIAL_GAP_TERMS
-                         else "unverified term")
-                gap = f"{label}: {t}"
-                if gap not in gaps:
-                    gaps.append(gap)
-        # Only surface a sentence when it carries an unfamiliar acronym/proper
-        # noun. Different wording alone is not treated as a gap.
-        unknown_acronyms = [a for a in re.findall(r"\b[A-Z]{2,}[A-Z0-9]*\b", s)
-                            if not present(a.lower(), resume_text)]
-        if unknown_acronyms and len(s) > 45:
-            gap = "unverified requirement: " + s[:110]
-            if gap not in gaps:
-                gaps.append(gap)
-    gaps = gaps[:8]
+    evidence = build_resume_evidence(resume_text)
+    items = []
+    for idx, text in enumerate(requirement_items(desc), start=1):
+        item = classify_requirement(text)
+        prefix = "M" if item["priority"] == "mandatory" else "D"
+        item["id"] = f"{prefix}{idx}"
+        items.append(judge_requirement(item, evidence))
+    items.append(location_requirement(row, evidence))
+
+    mandatory = [i for i in items if i["priority"] == "mandatory"]
+    desirable = [i for i in items if i["priority"] == "desirable"]
+    transfer_met, transfer_all = transferable_evidence(row, evidence)
+
+    weights = {k: float(v) for k, v in rule("weights", {}).items()}
+    if not mandatory:
+        weights["mandatory"] = 0
+        weights["desirable" if desirable else "transferable"] += 70
+    if not desirable:
+        weights["desirable"] = 0
+        weights["mandatory" if mandatory else "transferable"] += 20
+    if not transfer_all:
+        weights["transferable"] = 0
+        weights["mandatory" if mandatory else "desirable"] += 10
+
+    points = rule("status_points", {})
+    raw = 0.0
+    if mandatory:
+        per = weights["mandatory"] / len(mandatory)
+        raw += sum(per * float(points.get(i["status"], 0)) for i in mandatory)
+    if desirable:
+        per = weights["desirable"] / len(desirable)
+        raw += sum(per * float(points.get(i["status"], 0)) for i in desirable)
+    if transfer_all:
+        raw += weights["transferable"] * len(transfer_met) / len(transfer_all)
+
+    structured_count = len([i for i in items if i.get("kind") != "location"])
+    final, cap_applied = apply_caps(round(raw), items, structured_count)
+    band = band_for_score(final)
+    gap_statuses = ("partial", "unmet", "unverified")
+    gaps = [i for i in mandatory if i["status"] in gap_statuses]
+    matched = [i for i in items if i["status"] in ("met", "partial")]
+    coverage, _ = keyword_coverage(row, resume_text)
+
     summary = (
-        f"Technical {tech}/30; Experience/seniority {exp}/20; Responsibilities {resp}/20; "
-        f"Domain {domain}/10; Education {edu}/10; Location/compatibility {loc}/10 ({loc_note}). "
-        f"Resume evidence: {', '.join(tech_hits[:12]) or 'none verified'}"
-        + (f"; seniority: {', '.join(senior[:5])}" if senior else "")
-        + (f"; domains: {', '.join(domain_hits[:6])}" if domain_hits else "")
-        + ". " + (f"Gaps/unverified: {'; '.join(gaps)}. " if gaps else "")
-        + "Transparent evidence-based score, not an official ATS score."
+        f"Reality score {final}/100 ({band}). Raw requirement score {round(raw)}/100. "
+        f"Mandatory {len(mandatory)} with {len(gaps)} gaps; "
+        f"desirable {len(desirable)}; transferable facts "
+        f"{len(transfer_met)}/{len(transfer_all)}. "
+        f"Mandatory met {sum(1 for i in mandatory if i['status'] == 'met')}/"
+        f"{len(mandatory)}; desirable met "
+        f"{sum(1 for i in desirable if i['status'] == 'met')}/{len(desirable)}. "
+        f"Caps: {cap_applied}. Keyword coverage: {coverage} "
+        f"(report only; no score points). Requirement evidence: "
+        + "; ".join(format_requirement(i) for i in items[:12]) + "."
     )
-    band = band_for_score(total)
+    missing_parts = [format_requirement(i) for i in gaps[:12]]
+    if structured_count < 2:
+        missing_parts.append("not enough structured requirement statements in the advert to verify fit")
+    missing_text = "; ".join(missing_parts) or "none: all parsed mandatory requirements are evidenced"
+    status = "insufficient_evidence" if structured_count < 2 else ("all_met" if not gaps else "gaps")
     row.update({
-        "match_score": str(total), "match_summary": summary,
-        "matched_qualifications": "; ".join((tech_hits + senior + domain_hits)[:20]) or "none verified",
-        "missing_requirements": "; ".join(gaps) if gaps else "none identified",
+        "match_score": str(final), "match_summary": summary[:8000],
+        "matched_qualifications": "; ".join(format_requirement(i) for i in matched[:12]) or "none",
+        "missing_requirements": missing_text,
         "recommendation": {"strong": "Strong Match - Pursue", "review": "Review",
                            "fair": "Fair Match", "poor": "Poor Fit"}[band],
         "match_band": band,
         "document_status": "draft_not_generated",
+        "keyword_coverage": coverage,
+        "mandatory_status": status,
+        "mandatory_gap_count": str(len(gaps)),
+        "cap_applied": cap_applied,
+        "score_basis": "requirement_gated_v1",
     })
 
 
 def score_all(records, resume_text):
-    """Rescore every stored vacancy on each normal run.
-
-    Previously only unscored rows were evaluated, so vocabulary changes never
-    reached existing records. Scoring is deterministic and does not alter job
-    identity, URL, description or discovery history.
-    """
+    """Rescore every stored vacancy with the requirement-gated reality score."""
     for r in records.values():
         if r.get("status") == "excluded":
             r["recommendation"] = "Excluded - Profile Filter"
             r["match_band"] = "poor"
+            r["score_basis"] = "requirement_gated_v1"
             continue
         score_record(r, resume_text)
-
 
 # ---------------------------------------------------------------- board budgets and controls
 
@@ -2989,6 +3574,52 @@ def search_unjobs(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
 
 # ---------------------------------------------------------------- report
 
+def ai_narrative_lines(r):
+    """Report-only prompt templates for the on-demand writing step.
+
+    The engine never calls a model and never writes a draft here. It only places
+    prompts in the brief, so a human can use the master resume, the verified
+    requirements and the gap evidence in a separate writing step. Nothing in this
+    section reads or changes the deterministic score, band, caps or mandatory
+    status.
+    """
+    evidence = r.get("matched_qualifications", "")[:3000] or "no verified evidence recorded"
+    gaps = r.get("missing_requirements", "")[:3000] or "no gap evidence recorded"
+    return [
+        "", "## AI-Generated Narrative (report-only)", "",
+        "**AI-generated narrative, not part of the reality score.** Any text produced",
+        "from these prompts is a rough draft, must be labelled as AI-generated and",
+        "must be checked against the master resume before use. It cannot change the",
+        "match score, band, caps or brief eligibility.", "",
+        "Source facts for every prompt: the master resume at the `master_resume` path",
+        "in `JobSearch/job_search.md` CONFIG, plus the verified requirements and gap",
+        "evidence below. Keyword coverage is report-only and is deliberately excluded.", "",
+        "Verified requirements:", "", evidence, "",
+        "Gap evidence (context only, never a claim):", "", gaps, "",
+        "### Prompt 1: resume narrative", "",
+        "```text",
+        "Using only facts in the master resume and the verified requirements above,",
+        "write a concise resume narrative for this role. State only what the resume",
+        "evidences. Do not invent numbers, skills, experience, achievements,",
+        "certifications or projects. Do not mention keyword coverage or any score.",
+        "```", "",
+        "### Prompt 2: 30-second talking points", "",
+        "```text",
+        "Using only the same sources, write three 30-second talking points. Each point",
+        "must name an evidenced fact and its real scope. Do not fill gaps with guesses",
+        "and never present gap evidence as a claim.",
+        "```", "",
+        "### Prompt 3: cover-letter draft skeleton", "",
+        "```text",
+        "Using only the same sources, draft a cover letter of at most 250 words. Follow",
+        "resume_templates/PANEL-SPEC.md exactly, including HBR style, Action plus Scope",
+        "plus Impact bullets, banned phrases, no em dashes and no 'Why it matters'.",
+        "Mark each claim with the resume fact it comes from so a human can verify it",
+        "before rendering.",
+        "```", "",
+    ]
+
+
 def write_briefs(records):
     """Write one self-contained generation brief per strong (90+) vacancy.
 
@@ -2999,7 +3630,8 @@ def write_briefs(records):
     shortlist.mkdir(parents=True, exist_ok=True)
     count = 0
     for r in records.values():
-        if r.get("match_band") != "strong" or r.get("status") == "excluded":
+        if (r.get("match_band") != "strong" or r.get("status") == "excluded"
+                or r.get("mandatory_status") != "all_met"):
             continue
         slug = re.sub(r"[^a-z0-9]+", "-", f"{r.get('job_title','job')}-{r.get('company','')}".lower()).strip("-")[:70]
         folder = shortlist / f"{TODAY}_{slug or 'vacancy'}"
@@ -3033,6 +3665,8 @@ def write_briefs(records):
             "3. A 30-second talking-point script for this role.",
             "Record all three in `MATCH-NOTES.md`.", "",
         ])
+        if AI_ENHANCEMENT_ENABLED:
+            body += "\n".join(ai_narrative_lines(r))
         path.write_text(body, encoding="utf-8")
         r["brief_path"] = str(path)
         r["document_status"] = "brief_ready"
@@ -3069,6 +3703,11 @@ def write_report(records, cfg, meta):
               f"review {bands['review']}; strong {bands['strong']}",
               f"- Generation briefs written: {briefs} (strong roles only)",
               f"- Drafts generated automatically: 0", "",
+              "## Scoring model", "",
+              "- `match_score` is a deterministic requirement-gated reality score based on exact resume facts.",
+              "- Mandatory gaps cap the score at 69; an unmet degree field or core domain years caps at 49; two or more mandatory gaps cap at 39.",
+              "- `keyword_coverage` is report-only overlap and never adds fit points or affects bands or briefs.",
+              "- No LLM provider is used in the engine; scores are reproducible from the stored descriptions and master resume.", "",
               "## Top matches", ""]
     high = sorted((r for r in records.values() if r.get("match_band") == "strong"),
                   key=lambda r: -int(r.get("match_score") or 0))
@@ -3078,7 +3717,7 @@ def write_report(records, cfg, meta):
     if not high:
         lines.append("- No strong matches yet.")
     lines += ["", "## Limitations", "",
-              "- Scores are transparent evidence-based heuristics, not official ATS scores.",
+              "- Scores are deterministic requirement-gated reality scores, not official ATS scores.",
               "- No keyword search or rotation is used. Locations come from each board's filter "
               "or from real vacancy text; zero results are reported as zero.",
               "- robots.txt is ignored by explicit user instruction; the user accepts "
@@ -3178,6 +3817,9 @@ def search_google(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
 def main():
     cfg = load_config()
     configure_profile(cfg)
+    # AI enhancement layer: read from CONFIG; opt-in per run
+    global AI_ENHANCEMENT_ENABLED
+    AI_ENHANCEMENT_ENABLED = cfg.get("ai_enhancement", {}).get("enabled", False)
     units = generate_units(cfg)
     runtime_minutes = 15.0
     deadline = time.monotonic() + runtime_minutes * 60

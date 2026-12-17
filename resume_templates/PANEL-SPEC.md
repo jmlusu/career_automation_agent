@@ -1,6 +1,6 @@
 # Application Writing Specification
 
-This file is the instruction set for the on-demand writing step. It is used only after a user selects a generation brief from `JobSearch/shortlist/`. No application is sent anywhere.
+This file is the instruction set for the on-demand writing step. It is used only after a user selects an active generation brief from `JobSearch/shortlist/` for a role with a current requirement-gated score of 90 or above and all mandatory requirements met. Historical stress-test records are not active briefs. No application is sent anywhere.
 
 ## Panel
 
@@ -22,6 +22,7 @@ Write as a panel of six senior reviewers working together:
 ## Objectives
 
 - Align experience to the role's requirements, KPIs and language.
+- Use ATS language where it is evidenced. Keyword coverage is report-only and is not a fit score.
 - Optimise for ATS systems and senior human reviewers.
 - Reflect the correct level of professional experience.
 - Position the candidate as a high-impact problem solver and systems thinker, not just a technical executor.
@@ -106,6 +107,6 @@ Before returning any output:
 
 These are produced in the same writing step and recorded in `MATCH-NOTES.md`:
 
-1. An ATS-style score out of 100 for the **tailored resume**, with the reasoning behind it. This is a review score, not an official ATS result.
-2. A short rationale for why the resume fits the role and why the cover letter fits the role.
+1. A requirement-gated reality score out of 100 for the tailored resume, using the same deterministic rules as `JobSearch/job_search.md`: exact resume facts, requirement-by-requirement evidence, and the 69, 49 and 39 caps. Keyword overlap stays separate as report-only `keyword_coverage`. This is a review score, not an official ATS result, and no LLM scoring provider is used.
+2. A short rationale for why the resume fits the role and why the cover letter fits the role. It must name mandatory gaps plainly; it must not use keyword overlap as proof of fit.
 3. A 30-second talking-point script for the role.

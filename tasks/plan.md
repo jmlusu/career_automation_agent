@@ -6,6 +6,8 @@ Replace the keyword-and-rotation discovery engine with five fixed location/workp
 
 No project files were changed by the planning step. This plan is ready to implement in this repository.
 
+> Scoring note added 2026-12-01: the overlap-led score described below was superseded by the requirement-gated reality score in `JobSearch/job_search.md`. Briefs now require 90+ and all mandatory requirements met; post-tailoring scoring uses the same deterministic requirement gates rather than an ATS-style keyword score. The rest of this document remains the historical implementation plan.
+
 ## Architecture decisions
 
 1. **Five fixed search units, no rotation.** Units: Lilongwe Malawi; Blantyre Malawi; Remote with Malawi eligibility; Hybrid + Malawi; Remote, any location (no Malawi eligibility filter). Every run uses all units supported by each board. No day-of-year arithmetic, no variants, no coverage calculation.
