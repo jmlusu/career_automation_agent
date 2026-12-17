@@ -142,12 +142,12 @@ def build_ats(data):
         lines += [f"- {b}" for b in job.get("bullets", [])]
     lines += ["", "EDUCATION"]
     for e in data.get("education", []):
-        lines.append(f'{e["a"]} — {e.get("b", "")} — {e.get("d", "")}')
+        lines.append(" | ".join(x for x in (e["a"], e.get("b", ""), e.get("d", "")) if x))
     lines += ["", "CERTIFICATIONS"]
-    lines += [f'{c["a"]} — {c.get("b", "")}' for c in data.get("certifications", [])]
+    lines += [" | ".join(x for x in (c["a"], c.get("b", "")) if x) for c in data.get("certifications", [])]
     lines += ["", "LANGUAGES", ", ".join(f'{l["label"]}' for l in data.get("languages", []))]
     lines += ["", "AWARDS"]
-    lines += [f'{a["a"]} — {a.get("b", "")}' for a in data.get("awards", [])]
+    lines += [" | ".join(x for x in (a["a"], a.get("b", "")) if x) for a in data.get("awards", [])]
     return "\n".join(lines) + "\n"
 
 
@@ -380,9 +380,10 @@ def render_docx(data, path: Path):
         p.paragraph_format.space_after = Pt(1)
         run = p.add_run(cert["a"])
         run.font.size = Pt(9.5)
-        run2 = p.add_run(" — " + cert.get("b", ""))
-        run2.font.size = Pt(9)
-        color(run2, MUTED)
+        if cert.get("b"):
+            run2 = p.add_run(" | " + cert["b"])
+            run2.font.size = Pt(9)
+            color(run2, MUTED)
 
     heading("Languages")
     body(", ".join(l["label"] for l in data.get("languages", [])))
@@ -393,9 +394,10 @@ def render_docx(data, path: Path):
         p.paragraph_format.space_after = Pt(1)
         run = p.add_run(award["a"])
         run.font.size = Pt(9.5)
-        run2 = p.add_run(" — " + award.get("b", ""))
-        run2.font.size = Pt(9)
-        color(run2, MUTED)
+        if award.get("b"):
+            run2 = p.add_run(" | " + award["b"])
+            run2.font.size = Pt(9)
+            color(run2, MUTED)
 
     heading("Interests")
     body(", ".join(data.get("interests", [])))
