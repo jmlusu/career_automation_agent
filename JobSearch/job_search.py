@@ -923,6 +923,8 @@ def present(term, text):
     """Whole-term check with profile synonyms (e.g. adviser/advisor, programme/program)."""
     if not text:
         return False
+    term = norm_phrase(term)
+    text = norm_phrase(text)
     for variant in [term] + SYNONYMS.get(term.lower(), []):
         v = variant.lower()
         # Cheap substring pre-check avoids compiling/running a regex for the
