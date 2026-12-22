@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install CI dependencies
+        run: python -m pip install -r requirements-ci.txt
+
+      - name: Compile all Python sources
+        run: python -m compileall -q JobSearch resume_templates
+
+      - name: Lint (fatal syntax and undefined-name checks)
+        run: python -m ruff check --isolated --select E9,F63,F7,F82 JobSearch resume_templates
+
+      - name: Offline discovery checks (no live board requests)
+        run: |
+          python - <<'PY'
+          import json
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          sys.path.insert(0, "JobSearch")
+          import job_search as js
+
+          with tempfile.TemporaryDirectory() as td:
+              td = Path(td)
+              js.TRACK_STATE_FILE = td / "track_state.json"
+              js.REPORT_FILE = td / "report.md"
+
+              # Config stores a Windows absolute master-resume path; point the
+              # offline check at the tracked resume copy on the CI runner.
+              resume_src = Path("Master_Resume/Jacob Mlusu Master Resume 2026.md")
+              assert resume_src.is_file(), resume_src
+              resume_copy = td / "master_resume.md"
+              resume_copy.write_text(resume_src.read_text(encoding="utf-8"), encoding="utf-8")
+              cfg_text = Path("JobSearch/job_search.md").read_text(encoding="utf-8")
+              cfg_text = cfg_text.replace(
+                  "C:/Users/jmlus/OneDrive/Documents/Career/Master_Resume/Jacob Mlusu Master Resume 2026.md",
+                  str(resume_copy).replace("\\", "/"),
+              )
+              js.CONFIG_FILE = td / "job_search.md"
+              js.CONFIG_FILE.write_text(cfg_text, encoding="utf-8")
+
+              cfg = js.load_config()
+              js.configure_profile(cfg)
+              js.configure_title_tracks(cfg)
+              assert len(js.TITLE_TRACKS) == 6
+              assert sum(len(t["terms"]) for t in js.TITLE_TRACKS) == 659
+
+              units = js.generate_units(cfg)
+              expected_units = ["lilongwe", "blantyre", "remote", "hybrid_malawi", "remote_any"]
+              assert all([u["id"] for u in us] == expected_units for us in units.values())
+              assert all(u["query_kind"] == "geo" for us in units.values() for u in us)
+
+              board = next(b for b in cfg["boards"] if b["name"] == "LinkedIn Jobs")
+              budget = js.board_budget(cfg, board["name"])
+              configured = {t["id"]: {x["term"] for x in t["terms"]} for t in js.TITLE_TRACKS}
+              counts = {tid: 0 for tid in configured}
+              for _ in range(20):
+                  plan, info = js.build_board_query_plan(cfg, board, units[board["name"]], budget)
+                  assert info["search_capable"] is True
+                  assert len(plan) <= int(budget["max_searches"])
+                  for q in plan:
+                      if q["query_kind"] != "geo":
+                          tid = q["track_id"]
+                          counts[tid] += 1
+                          assert q["query_term"] in configured[tid]
+              assert all(v > 0 for v in counts.values()), counts
+              assert counts["executive"] >= counts["transformation_consulting"]
+              cursors = json.loads(js.TRACK_STATE_FILE.read_text(encoding="utf-8"))["boards"][board["name"]]["term_cursor"]
+              assert all(v > 8 for v in cursors.values()), cursors
+
+              for name in ("Aganyu", "Mthandizi", "CareerNova", "ReliefWeb Jobs", "UN Careers"):
+                  b = next(x for x in cfg["boards"] if x["name"] == name)
+                  _, info = js.build_board_query_plan(cfg, b, units[name], js.board_budget(cfg, name))
+                  assert info["search_capable"] is False and info["title_track_queries"] == 0
+
+              def classify(executed_delta, pages_delta, errors=(), restricted=False, skip=None):
+                  meta = {"errors": {"B": []}, "discovered": 100, "duplicates": 0,
+                          "board_stats": {}, "boards": {},
+                          "title_tracks": {t["id"]: {"priority": t["priority"], "terms": len(t["terms"])} for t in js.TITLE_TRACKS},
+                          "track_plan": {}}
+                  stats = js.new_board_stats({"max_searches": 5}, 5, 5)
+                  before = js.query_exec_snapshot(stats, meta, "B")
+                  stats["executed"] += executed_delta
+                  stats["pages"] += pages_delta
+                  stats["restriction_stops"] = 1 if restricted else 0
+                  meta["errors"]["B"].extend(errors)
+                  if skip:
+                      stats["skip_reasons"][skip] = 1
+                  qrec = {"track": "executive", "query": "CTO", "kind": "role_title", "unit": "lilongwe", "status": "attempted"}
+                  return js.classify_query_execution(stats, meta, "B", qrec, before)["status"]
+
+              assert classify(1, 1) == "ok"
+              assert classify(0, 0, skip="board has no keyword search; first query only") == "blocked"
+              assert classify(1, 1, errors=["detail fetch failed"]) == "partial"
+              assert classify(1, 0, errors=["API HTTP 500"]) == "failed"
+              assert classify(1, 0, errors=["restriction signal 429: board stopped"], restricted=True) == "blocked"
+
+              meta = {"errors": {}, "discovered": 0, "duplicates": 0, "board_stats": {}, "boards": {},
+                      "title_tracks": {t["id"]: {"priority": t["priority"], "terms": len(t["terms"])} for t in js.TITLE_TRACKS},
+                      "track_plan": {b["name"]: {"search_capable": True, "scheduled_total": 2,
+                                                 "track_ids": ["executive", "ai_leadership"]} for b in cfg["boards"]}}
+              stats = js.new_board_stats({"max_searches": 10}, 5, 2)
+              stats["track_query_exec"] = [
+                  {"track": "executive", "status": "ok"},
+                  {"track": "ai_leadership", "status": "blocked"},
+              ]
+              js.finish_board(meta, board["name"], stats, [], "ok", 0)
+              assert meta["board_stats"][board["name"]]["track_query_summary"] == {
+                  "attempted": 2, "ok": 1, "partial": 0, "blocked": 1, "failed": 0, "skipped": 0}
+              js.write_report({}, cfg, meta)
+              report = js.REPORT_FILE.read_text(encoding="utf-8")
+              line = next(l for l in report.splitlines() if l.startswith("| LinkedIn Jobs | yes |"))
+              cols = [c.strip() for c in line.strip("|").split("|")]
+              assert set(cols[8].split(", ")) == {"executive"}
+              assert set(cols[9].split(", ")) == set(configured) - {"executive"}
+              assert "not proof that the endpoint returned relevant or valid vacancies" in report
+          print("Offline discovery checks passed")
+          PY
