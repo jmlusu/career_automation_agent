@@ -92,14 +92,382 @@ def norm_phrase(text):
 
 
 CURRENT_UNIT = {"id": "unknown", "label": "", "location": "",
-                "workplace": "", "eligibility_filter": True}
+                "workplace": "", "eligibility_filter": True, "track_id": "unknown",
+                "query_term": "", "query_kind": "geo"}
+
+TITLE_TRACKS = []
+TITLE_TRACK_INDEX = {}
+TRACK_STATE_FILE = PROFILE_DIR / "title_track_state.json"
+TITLE_TRACK_STOPWORDS = {
+    "a", "an", "and", "for", "in", "of", "or", "the", "to", "with", "without",
+    "lead", "manager", "director", "head", "chief", "officer", "specialist",
+    "advisor", "adviser", "consultant", "architect", "engineer", "principal",
+    "senior", "vp", "vice", "president", "executive", "program", "programme",
+    "project", "portfolio", "management", "systems", "system", "technology",
+    "digital", "data", "ai", "information", "enterprise", "business", "global",
+    "international", "regional", "country", "solutions", "solution", "services",
+    "service", "platforms", "platform", "technical", "strategy", "transformation",
+}
+ROLE_HINTS = (
+    "chief", "officer", "director", "head", "vp", "vice president", "lead",
+    "manager", "principal", "architect", "advisor", "adviser", "consultant",
+    "specialist", "engineer", "analyst", "coordinator", "president",
+)
+
+
+def _track_term_kind(term):
+    low = (term or "").lower()
+    if any(h in low for h in ROLE_HINTS):
+        return "role_title"
+    words = [w for w in re.findall(r"[a-z0-9&]+", low) if w not in TITLE_TRACK_STOPWORDS]
+    if len(words) >= 3:
+        return "role_family"
+    return "skill_or_technology"
+
+
+def _norm_track_term(term):
+    return clean(term).lower()
+
+
+def load_title_tracks(cfg):
+    """Load configured title tracks. Missing/invalid config fails loudly."""
+    profile = cfg.get("profile", {})
+    if "title_tracks" not in profile:
+        raise SystemExit("BLOCKER: profile.title_tracks missing from config")
+    raw_tracks = profile.get("title_tracks")
+    if not isinstance(raw_tracks, list):
+        raise SystemExit("BLOCKER: profile.title_tracks must be a list")
+    tracks = []
+    seen_ids = set()
+    for i, track in enumerate(raw_tracks):
+        if not isinstance(track, dict):
+            raise SystemExit(f"BLOCKER: title track #{i + 1} must be an object")
+        track_id = str(track.get("id") or "").strip()
+        if not track_id:
+            raise SystemExit(f"BLOCKER: title track #{i + 1} missing id")
+        if track_id in seen_ids:
+            raise SystemExit(f"BLOCKER: duplicate title track id: {track_id}")
+        seen_ids.add(track_id)
+        terms = track.get("terms", [])
+        if not isinstance(terms, list) or not any(clean(t) for t in terms):
+            raise SystemExit(f"BLOCKER: title track {track_id} has no usable terms")
+        cleaned = []
+        seen_terms = set()
+        for term in terms:
+            t = clean(str(term or ""))
+            key = _norm_track_term(t)
+            if not t or key in seen_terms:
+                continue
+            seen_terms.add(key)
+            cleaned.append({"term": t, "kind": _track_term_kind(t), "norm": key})
+        if not cleaned:
+            raise SystemExit(f"BLOCKER: title track {track_id} has no usable unique terms")
+        priority = track.get("priority", 1.0)
+        try:
+            priority = float(priority)
+        except Exception:
+            raise SystemExit(f"BLOCKER: title track {track_id} has invalid priority")
+        tracks.append({
+            "id": track_id,
+            "priority": priority,
+            "context_required": [clean(str(x)) for x in (track.get("context_required") or []) if clean(str(x))],
+            "terms": cleaned,
+        })
+    return tracks
+
+
+def configure_title_tracks(cfg):
+    global TITLE_TRACKS, TITLE_TRACK_INDEX
+    TITLE_TRACKS = load_title_tracks(cfg)
+    TITLE_TRACK_INDEX = {t["id"]: t for t in TITLE_TRACKS}
+    total = sum(len(t["terms"]) for t in TITLE_TRACKS)
+    log(f"Loaded {len(TITLE_TRACKS)} title tracks ({total} configured terms)")
+    return TITLE_TRACKS
+
+
+def _load_track_state():
+    if TRACK_STATE_FILE.exists():
+        try:
+            data = json.loads(TRACK_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"version": 1, "boards": {}}
+
+
+def _save_track_state(state):
+    TRACK_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TRACK_STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _track_query_groups(track, board_name="", mode=""):
+    """Build the full, ordered query-group list for a track.
+
+    All configured terms remain discoverable over successive runs (rotation uses
+    the full list). Alternative titles/aliases are NOT joined with plain spaces
+    because many board search endpoints may treat spaces as AND, which would make
+    alternatives over-restrictive. Terms are only combined when a board-specific
+    supported alternative-query syntax is explicitly known; currently none are.
+    """
+    # Preserve kind distinction and stable configured order within each kind.
+    buckets = {
+        "role_title": [t for t in track["terms"] if t["kind"] == "role_title"],
+        "role_family": [t for t in track["terms"] if t["kind"] == "role_family"],
+        "skill_or_technology": [t for t in track["terms"] if t["kind"] == "skill_or_technology"],
+    }
+    order = ["role_title", "role_family", "skill_or_technology"]
+    ordered = []
+    while any(buckets[k] for k in order):
+        progressed = False
+        for kind in order:
+            bucket = buckets[kind]
+            if not bucket:
+                continue
+            ordered.append(bucket.pop(0))
+            progressed = True
+        if not progressed:
+            break
+
+    groups = []
+    for item in ordered:
+        # One term per query by default. No space-joined alternatives.
+        groups.append({
+            "term": item["term"],
+            "kind": item["kind"],
+            "group": item["kind"],
+            "terms": [item["term"]],
+            "norms": [item["norm"]],
+        })
+    return groups
+
+
+def _representative_track_queries(track, max_queries):
+    """Backward-compatible name: return all query groups for a track.
+
+    The max_queries argument is ignored so callers cannot accidentally clip the
+    discoverable term set; budgeting/rotation is handled by title_track_query_plan().
+    """
+    return _track_query_groups(track)
+
+
+def title_track_query_plan(cfg, board_name, budget, units, mode=""):
+    """Build controlled, rotating role-focused queries for a search-capable board.
+
+    The plan is bounded by the board's existing search budget and persists a
+    per-board cursor so every enabled track receives coverage over successive runs.
+    All configured terms remain discoverable because rotation advances over the full
+    per-track query-group list (not a fixed first subset). Track priorities influence
+    coverage proportionately while every track gets baseline coverage.
+    """
+    if not TITLE_TRACKS:
+        return [], {"tracks_total": 0, "tracks_scheduled": 0, "queries_total": 0,
+                    "title_track_queries": 0, "track_ids": [], "role_budget": 0, "geo_budget": 0}
+    max_searches = max(1, int(budget.get("max_searches") or len(units) or 1))
+    # Keep room for geographic coverage; use remaining budget for role queries.
+    geo_budget = min(len(units), max_searches)
+    role_budget = max(0, max_searches - geo_budget)
+    state = _load_track_state()
+    bstate = state.setdefault("boards", {}).setdefault(board_name, {
+        "track_cursor": 0, "term_cursor": {}, "last_track_ids": [], "served_counts": {},
+    })
+    track_cursor = int(bstate.get("track_cursor") or 0) % len(TITLE_TRACKS)
+    ordered_tracks = [TITLE_TRACKS[(track_cursor + i) % len(TITLE_TRACKS)] for i in range(len(TITLE_TRACKS))]
+    term_cursor = bstate.setdefault("term_cursor", {})
+    served_counts = bstate.setdefault("served_counts", {})
+
+    # Build full query-group lists per track (all terms discoverable).
+    per_track = {}
+    groups_by_track = {}
+    for track in ordered_tracks:
+        groups = _track_query_groups(track, board_name=board_name, mode=mode)
+        groups_by_track[track["id"]] = groups
+        if not groups:
+            continue
+        start = int(term_cursor.get(track["id"]) or 0) % len(groups)
+        per_track[track["id"]] = groups[start:] + groups[:start]
+
+    # Priority-weighted target slots, deterministic and starvation-safe.
+    # Every track gets 1 baseline slot when budget allows; remaining slots are
+    # distributed by configured priority.
+    active = [t for t in ordered_tracks if per_track.get(t["id"])]
+    target = {t["id"]: 0 for t in active}
+    remaining = role_budget
+    if active and remaining > 0:
+        baseline = min(len(active), remaining)
+        for i in range(baseline):
+            target[active[i]["id"]] += 1
+        remaining -= baseline
+        total_priority = sum(max(float(t.get("priority", 1.0) or 0.0), 0.0) for t in active) or float(len(active))
+        # fractional allocation
+        fracs = []
+        allocated = 0
+        for t in active:
+            p = max(float(t.get("priority", 1.0) or 0.0), 0.0)
+            exact = remaining * (p / total_priority)
+            whole = int(exact)
+            target[t["id"]] += whole
+            allocated += whole
+            fracs.append((exact - whole, -float(t.get("priority", 1.0) or 0.0), t["id"]))
+        leftover = remaining - allocated
+        for _, _, tid in sorted(fracs, reverse=True):
+            if leftover <= 0:
+                break
+            target[tid] += 1
+            leftover -= 1
+
+    scheduled = []
+    # Round-robin by weighted target so no track monopolizes and low-priority tracks are not starved.
+    while len(scheduled) < role_budget and per_track:
+        progressed = False
+        for track in ordered_tracks:
+            tid = track["id"]
+            qlist = per_track.get(tid)
+            if not qlist or target.get(tid, 0) <= 0:
+                continue
+            item = qlist.pop(0)
+            scheduled.append({"track": track, "query": item})
+            target[tid] -= 1
+            progressed = True
+            if not qlist:
+                per_track.pop(tid, None)
+            if len(scheduled) >= role_budget:
+                break
+        if not progressed:
+            # If targets exhausted due to rounding, allow remaining tracks with available groups.
+            for track in ordered_tracks:
+                tid = track["id"]
+                qlist = per_track.get(tid)
+                if not qlist:
+                    continue
+                item = qlist.pop(0)
+                scheduled.append({"track": track, "query": item})
+                progressed = True
+                if not qlist:
+                    per_track.pop(tid, None)
+                if len(scheduled) >= role_budget:
+                    break
+        if not progressed:
+            break
+
+    # Advance cursors only by what was scheduled; cursor indexes the full group list.
+    scheduled_counts = {}
+    for item in scheduled:
+        tid = item["track"]["id"]
+        scheduled_counts[tid] = scheduled_counts.get(tid, 0) + 1
+        served_counts[tid] = int(served_counts.get(tid) or 0) + 1
+    for track_id, count in scheduled_counts.items():
+        groups = groups_by_track.get(track_id) or []
+        if not groups:
+            continue
+        term_cursor[track_id] = (int(term_cursor.get(track_id) or 0) + count) % len(groups)
+    if scheduled:
+        last_track = scheduled[-1]["track"]["id"]
+        last_index = next((i for i, t in enumerate(TITLE_TRACKS) if t["id"] == last_track), track_cursor)
+        bstate["track_cursor"] = (last_index + 1) % len(TITLE_TRACKS)
+        bstate["last_track_ids"] = [item["track"]["id"] for item in scheduled]
+    _save_track_state(state)
+
+    # Controlled geo expansion: one rotating geo unit per representative query.
+    plan = []
+    geo_order = [u for u in units if u.get("id") in ("lilongwe", "blantyre", "remote", "hybrid_malawi", "remote_any")]
+    if not geo_order:
+        geo_order = list(units)
+    for i, item in enumerate(scheduled):
+        track = item["track"]
+        query = item["query"]
+        unit = geo_order[i % len(geo_order)]
+        plan.append(dict(unit,
+                         family=unit["id"],
+                         keyword=query["term"],
+                         query_term=query["term"],
+                         query_kind=query["kind"],
+                         track_id=track["id"],
+                         track_priority=track["priority"],
+                         locations=[],
+                         location=unit["location"],
+                         unit_param=board_unit_param(cfg, board_name, unit["id"])))
+    # Report coverage over full term universe (not just current groups scheduled).
+    track_term_coverage = {}
+    for t in TITLE_TRACKS:
+        groups = groups_by_track.get(t["id"]) or _track_query_groups(t, board_name=board_name, mode=mode)
+        cur = int(term_cursor.get(t["id"]) or 0) % (len(groups) or 1)
+        seen_terms = []
+        for g in groups[:cur]:
+            seen_terms.extend(g.get("terms") or [g.get("term")])
+        # dedupe while preserving order
+        seen_norm = []
+        seen_set = set()
+        for term in seen_terms:
+            k = norm_phrase(term)
+            if k in seen_set:
+                continue
+            seen_set.add(k)
+            seen_norm.append(term)
+        total_terms = len(t.get("terms") or [])
+        covered = len(seen_norm)
+        track_term_coverage[t["id"]] = {
+            "covered_terms": covered,
+            "total_terms": total_terms,
+            "uncovered_terms": max(0, total_terms - covered),
+            "cursor": cur,
+            "groups_total": len(groups),
+        }
+    info = {
+        "tracks_total": len(TITLE_TRACKS),
+        "tracks_scheduled": len({x["track"]["id"] for x in scheduled}),
+        "queries_total": len(plan),
+        "title_track_queries": len(plan),
+        "track_ids": [x["track"]["id"] for x in scheduled],
+        "role_budget": role_budget,
+        "geo_budget": geo_budget,
+        "track_term_coverage": track_term_coverage,
+        "track_targets": {k: v for k, v in target.items()},
+    }
+    return plan, info
+
+
+def board_unit_param(cfg, board_name, unit_id):
+    for board in cfg.get("boards", []):
+        if board.get("name") == board_name:
+            return (board.get("unit_params") or {}).get(unit_id, "")
+    return ""
+
+
+def title_track_matches(text):
+    text_low = (text or "").lower()
+    matched = []
+    for track in TITLE_TRACKS:
+        hits = []
+        for item in track["terms"]:
+            term = item["norm"]
+            if not term:
+                continue
+            if present(item["term"].lower(), text_low):
+                hits.append(item["term"])
+                if len(hits) >= 5:
+                    break
+        if hits:
+            matched.append({"track_id": track["id"], "priority": track["priority"], "hits": hits})
+    return matched
+
+
+def annotate_title_track_matches(records):
+    for r in records.values():
+        title = clean(r.get("job_title") or "")
+        desc = clean(r.get("description") or "")[:500]
+        matches = title_track_matches(f"{title}\n{desc}")
+        r["title_tracks_matched"] = ";".join(m["track_id"] for m in matches) or "none"
+        r["title_track_hits"] = " | ".join(
+            f"{m['track_id']}:{','.join(m['hits'][:3])}" for m in matches)[:500] or "none"
+    return records
 
 
 def generate_units(cfg):
-    """Return the fixed location/workplace units scheduled for each enabled board.
+    """Return geographic/workplace units scheduled for each enabled board.
 
-    There is no keyword search, rotation or day-of-year scheduling. Boards flagged
-    as catalogues use only the first unit and classify listings from real text.
+    Geographic units remain intact. Role-focused title-track queries are added by
+    build_board_query_plan() for search-capable boards; catalogues keep catalogue behavior.
     """
     units = cfg.get("search_units", [])
     result = {}
@@ -109,10 +477,43 @@ def generate_units(cfg):
         result[board["name"]] = [
             dict(u, family=u["id"], keyword=u["label"], locations=[],
                  location=u["location"],
+                 query_term="", query_kind="geo", track_id="geo",
                  unit_param=board.get("unit_params", {}).get(u["id"], ""))
             for u in units
         ]
     return result
+
+
+def build_board_query_plan(cfg, board, geo_units, budget):
+    """Compose geo units + role-focused title-track queries for search-capable boards.
+
+    Catalogue boards return their existing geo units (normally one due catalogue handling).
+    Search-capable boards get geo units first, then representative title-track queries
+    within the same board budget.
+    """
+    mode = ((board.get("budget") or {}).get("query_mode") or "").lower()
+    catalogue = bool(board.get("catalogue"))
+    # Only boards that actually accept keyword queries get title-track query expansion.
+    # Handoff/live boards and catalogue boards keep their existing retrieval behavior.
+    search_capable = ((not catalogue)
+                      and not board.get("handoff_enabled")
+                      and mode in ("location", "keyword", "search"))
+    geo_plan = [dict(u) for u in geo_units]
+    for q in geo_plan:
+        q.setdefault("query_term", "")
+        q.setdefault("query_kind", "geo")
+        q.setdefault("track_id", "geo")
+    if not search_capable:
+        return geo_plan, {"search_capable": False, "title_track_queries": 0,
+                          "tracks_scheduled": 0, "track_ids": []}
+    role_plan, info = title_track_query_plan(cfg, board["name"], budget, geo_units, mode=mode)
+    combined = geo_plan + role_plan
+    # Respect max_searches hard cap.
+    max_searches = max(1, int(budget.get("max_searches") or len(combined)))
+    combined = combined[:max_searches]
+    info["search_capable"] = True
+    info["scheduled_total"] = len(combined)
+    return combined, info
 
 
 # Scoring vocabulary: a term is credited only if it appears in BOTH the real
@@ -1289,6 +1690,74 @@ def note_skip(stats, reason):
     stats["skip_reasons"][reason] = stats["skip_reasons"].get(reason, 0) + 1
 
 
+def note_track_query(stats, track, query, kind, unit, status="attempted"):
+    stats.setdefault("track_queries", []).append({
+        "track": track or "geo",
+        "query": query or "",
+        "kind": kind or "geo",
+        "unit": unit or "unknown",
+        "status": status,
+    })
+    stats.setdefault("tracks_seen", set()).add(track or "geo")
+
+
+def mark_last_track_query(stats, status, reason=""):
+    tqs = stats.get("track_queries") or []
+    if not tqs:
+        return
+    tqs[-1]["status"] = status
+    if reason:
+        tqs[-1]["reason"] = reason
+
+
+def query_exec_snapshot(stats, meta, board):
+    """Capture adapter-visible counters before dispatching one planned query."""
+    return {
+        "errors": len(meta.get("errors", {}).get(board, [])),
+        "restriction_stops": int(stats.get("restriction_stops", 0)),
+        "pages": int(stats.get("pages", 0)),
+        "hydrated": int(stats.get("hydrated", 0)),
+        "discovered": int(meta.get("discovered", 0)),
+        "executed": int(stats.get("executed", 0)),
+        "skips": dict(stats.get("skip_reasons", {})),
+    }
+
+
+def classify_query_execution(stats, meta, board, qrec, before):
+    """Classify a query from actual adapter-visible outcomes, not scheduling.
+
+    `ok` means an adapter request progressed without recorded errors; it is not
+    proof that the remote endpoint returned relevant or valid vacancies.
+    Adapters may return without an error while making no effective request
+    (e.g. first-query-only boards or a board already stopped); those are
+    classified as `blocked`, never `ok`.
+    """
+    new_errors = meta.get("errors", {}).get(board, [])[before["errors"]:]
+    restricted = int(stats.get("restriction_stops", 0)) > before["restriction_stops"]
+    progressed = (int(stats.get("pages", 0)) > before["pages"]
+                  or int(stats.get("hydrated", 0)) > before["hydrated"]
+                  or int(meta.get("discovered", 0)) > before["discovered"])
+    effective = int(stats.get("executed", 0)) > before["executed"] and progressed
+    qrec["request_made"] = bool(effective)
+    if restricted:
+        qrec["status"] = "blocked"
+        qrec["reason"] = (new_errors[-1] if new_errors else "restriction/challenge")
+    elif not effective and not new_errors:
+        qrec["status"] = "blocked"
+        new_skips = [k for k, v in (stats.get("skip_reasons") or {}).items()
+                     if int(v) > int(before["skips"].get(k, 0))]
+        qrec["reason"] = (new_skips[-1] if new_skips else "adapter made no effective request")
+    elif new_errors and not progressed:
+        qrec["status"] = "failed"
+        qrec["reason"] = new_errors[-1][:160]
+    elif new_errors:
+        qrec["status"] = "partial"
+        qrec["reason"] = new_errors[-1][:160]
+    else:
+        qrec["status"] = "ok"
+    return qrec
+
+
 def restriction_signal(page, budget):
     """Detect restriction text without attempting to evade it."""
     signals = [s.lower() for s in budget.get("restriction_signals", [])]
@@ -1418,6 +1887,30 @@ def finish_board(meta, board, stats, errors, summary, dupes_before):
     stats["duplicates"] = meta["duplicates"] - dupes_before
     stats["units"] = sorted(set(stats["units"]))
     stats["locations"] = sorted(set(stats["locations"]))
+    if isinstance(stats.get("tracks_seen"), set):
+        stats["tracks_seen"] = sorted(stats["tracks_seen"])
+    # Keep report JSON-serializable and compact.
+    tq = stats.get("track_queries") or []
+    stats["track_queries"] = tq[-120:]
+    tqe = stats.get("track_query_exec") or []
+    stats["track_query_exec"] = tqe[-200:]
+    # Summarize actual execution outcomes (do not conflate scheduled with success).
+    # attempted = all queries entered into the execution loop; ok/partial/blocked/failed
+    # are their observed adapter-visible outcomes.
+    summary_exec = {"attempted": 0, "ok": 0, "partial": 0, "blocked": 0, "failed": 0, "skipped": 0}
+    by_track = {}
+    for q in stats["track_query_exec"]:
+        st = q.get("status") or "attempted"
+        summary_exec["attempted"] += 1
+        if st in summary_exec and st != "attempted":
+            summary_exec[st] += 1
+        tid = q.get("track") or "unknown"
+        t = by_track.setdefault(tid, {"attempted": 0, "ok": 0, "partial": 0, "blocked": 0, "failed": 0})
+        t["attempted"] += 1
+        if st in t and st != "attempted":
+            t[st] += 1
+    stats["track_query_summary"] = summary_exec
+    stats["track_query_by_track"] = by_track
     meta["board_stats"][board] = stats
     meta["errors"][board] = errors
     meta["boards"][board] = summary
@@ -1620,10 +2113,11 @@ def search_html_catalogue(ctx, page, cfg, queries, records, by_id, by_url, meta,
         if not budget_left(deadline, stats):
             note_skip(stats, "runtime budget reached")
             continue
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         url = spec["url"](q) if callable(spec["url"]) else spec["url"]
         try:
@@ -1769,19 +2263,20 @@ def search_linkedin(ctx, page, cfg, queries, records, by_id, by_url, meta, budge
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         family_locs = q.get("locations") or locations
         location = clean(q.get("location") or "") or (family_locs[0] if family_locs else "Malawi")
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
                 if not budget_left(deadline, stats):
                     note_skip(stats, "runtime budget reached")
                     break
-                params = {"keywords": "", "location": unit["location"]}
+                params = {"keywords": keyword if q.get("query_kind") != "geo" else "", "location": unit["location"]}
                 if pn:
                     params["start"] = str(pn * 25)
                 resp = page.goto(
@@ -1925,11 +2420,12 @@ def search_reliefweb(ctx, page, cfg, queries, records, by_id, by_url, meta, budg
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -2074,11 +2570,12 @@ def search_un(ctx, page, cfg, queries, records, by_id, by_url, meta, budget, sta
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, items_seen = new, 0
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -2211,18 +2708,23 @@ def search_jobsearchmalawi(ctx, page, cfg, queries, records, by_id, by_url, meta
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
                 if not budget_left(deadline, stats):
                     note_skip(stats, "runtime budget reached")
                     break
-                params = {"search_location": unit["location"]}
+                params = {}
+                if q.get("query_kind") != "geo" and keyword:
+                    params["search_keywords"] = keyword
+                if unit.get("location") and unit.get("location") != "Remote":
+                    params["search_location"] = unit["location"]
                 if pn:
                     params["paged"] = str(pn + 1)
                 resp = page.goto(
@@ -2400,18 +2902,23 @@ def search_careersmw(ctx, page, cfg, queries, records, by_id, by_url, meta, budg
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
                 if not budget_left(deadline, stats):
                     note_skip(stats, "runtime budget reached")
                     break
-                params = {"search_location": unit["location"]}
+                params = {}
+                if q.get("query_kind") != "geo" and keyword:
+                    params["search_keywords"] = keyword
+                if unit.get("location") and unit.get("location") != "Remote":
+                    params["search_location"] = unit["location"]
                 if pn:
                     params["offset"] = str(pn * 50)
                 resp = page.goto(
@@ -2589,11 +3096,12 @@ def search_aganyu(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, items_seen = new, 0
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -2601,6 +3109,8 @@ def search_aganyu(ctx, page, cfg, queries, records, by_id, by_url, meta, budget,
                     note_skip(stats, "runtime budget reached")
                     break
                 params = {"page": pn + 1, "limit": 30}
+                if q.get("query_kind") != "geo" and keyword:
+                    params["query"] = keyword
                 resp = ctx.request.get(api + "?" + urllib.parse.urlencode(params),
                                        timeout=int(budget["timeout_seconds"]) * 1000)
                 signal = response_restriction(resp, budget)
@@ -2697,11 +3207,12 @@ def search_careerad(ctx, page, cfg, queries, records, by_id, by_url, meta, budge
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -2847,11 +3358,12 @@ def search_mthandizi(ctx, page, cfg, queries, records, by_id, by_url, meta, budg
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             resp = page.goto("https://www.mthandizi.com/jobs",
@@ -2981,11 +3493,12 @@ def search_malawijobs(ctx, page, cfg, queries, records, by_id, by_url, meta, bud
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -3173,11 +3686,12 @@ def search_malawi24(ctx, page, cfg, queries, records, by_id, by_url, meta, budge
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(keyword-only endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             for pn in range(int(budget["max_pages_per_search"])):
@@ -3187,6 +3701,8 @@ def search_malawi24(ctx, page, cfg, queries, records, by_id, by_url, meta, budge
                 # This site's robots.txt disallows the site-wide ?s= search.
                 # The marketplace filter endpoint uses ?q= and is allowed.
                 params = {"location": unit.get("unit_param", "")}
+                if q.get("query_kind") != "geo" and keyword:
+                    params["q"] = keyword
                 if pn:
                     params["paged"] = str(pn + 1)
                 resp = page.goto(
@@ -3326,11 +3842,12 @@ def search_careernova(ctx, page, cfg, queries, records, by_id, by_url, meta, bud
             note_skip(stats, "runtime budget reached")
             continue
         unit = q
-        keyword = q.get("label", "")
+        keyword = q.get("query_term") or q.get("label", "")
         location = "(catalogue endpoint)"
         new_before, cards = new, []
         stats["executed"] += 1
         stats["units"].append(q.get("family", "manual_queries"))
+        note_track_query(stats, q.get("track_id", "geo"), keyword, q.get("query_kind", "geo"), q.get("id", "unknown"), status="attempted")
         stats["locations"].append(location)
         try:
             resp = page.goto("https://careernova.net/jobs",
@@ -3677,7 +4194,15 @@ def write_briefs(records):
 def write_report(records, cfg, meta):
     lines = ["# Location-first job discovery report", "",
              f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", "",
-             "## Search units", "", "| Unit | Location | Workplace | Malawi eligibility filter |", "|---|---|---|---|"]
+             "## Title tracks (discovery)", ""]
+    tt = meta.get("title_tracks") or {}
+    if tt:
+        lines += ["| Track | Priority | Configured terms |", "|---|---:|---:|"]
+        for tid, info in tt.items():
+            lines.append(f"| {tid} | {info.get('priority','')} | {info.get('terms',0)} |")
+    else:
+        lines.append("- No title tracks loaded.")
+    lines += ["", "## Search units", "", "| Unit | Location | Workplace | Malawi eligibility filter |", "|---|---|---|---|"]
     for u in cfg.get("search_units", []):
         lines.append(f"| {u['label']} | {u.get('location','')} | {u.get('workplace','')} | "
                      f"{'yes' if u.get('eligibility_filter') else 'no'} |")
@@ -3695,6 +4220,13 @@ def write_report(records, cfg, meta):
              for b in ("poor", "fair", "review", "strong")}
     briefs = sum(1 for r in records.values()
                  if r.get("brief_path") not in ("", "unknown", None))
+    track_plan = meta.get("track_plan") or {}
+    scheduled_tracks = sorted({t for p in track_plan.values() for t in (p.get('track_ids') or [])})
+    covered_tracks = set()
+    for bs in (meta.get('board_stats') or {}).values():
+        for tid, t in (bs.get('track_query_by_track') or {}).items():
+            if int(t.get('ok',0)) + int(t.get('partial',0)) > 0:
+                covered_tracks.add(tid)
     lines += ["", "## Results", "",
               f"- Listings discovered: {meta['discovered']}",
               f"- Duplicate sightings: {meta['duplicates']}",
@@ -3702,7 +4234,40 @@ def write_report(records, cfg, meta):
               f"- Bands: poor {bands['poor']}; fair {bands['fair']}; "
               f"review {bands['review']}; strong {bands['strong']}",
               f"- Generation briefs written: {briefs} (strong roles only)",
-              f"- Drafts generated automatically: 0", "",
+              f"- Drafts generated automatically: 0",
+              f"- Title tracks loaded: {len(meta.get('title_tracks') or {})}; scheduled this run: {len(scheduled_tracks)}; with successful/partial query coverage: {len(covered_tracks)}", "",
+              "## Title-track query execution (actual, this run)", "",
+              "| Board | Search-capable | Scheduled | Attempted | OK | Partial | Blocked | Failed | Tracks w/ coverage | Tracks no coverage |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
+    for b in cfg.get('boards', []):
+        name = b['name']
+        p = track_plan.get(name) or {}
+        bs = (meta.get('board_stats') or {}).get(name) or {}
+        summ = bs.get('track_query_summary') or {}
+        attempted = int(summ.get('attempted', 0))
+        ok_n = int(summ.get('ok', 0))
+        partial_n = int(summ.get('partial', 0))
+        blocked_n = int(summ.get('blocked', 0))
+        failed_n = int(summ.get('failed', 0))
+        by_track = bs.get('track_query_by_track') or {}
+        configured_tracks = sorted((meta.get('title_tracks') or {}).keys())
+        # Coverage requires an actual ok/partial query outcome for that track on this board.
+        covered = [tid for tid in configured_tracks if tid in by_track and int(by_track[tid].get('ok', 0)) + int(by_track[tid].get('partial', 0)) > 0]
+        no_cov = [tid for tid in configured_tracks if tid not in covered]
+        sched = int(bs.get('scheduled', p.get('scheduled_total', p.get('title_track_queries', p.get('queries_total', 0)) or 0)) or 0)
+        lines.append(f"| {name} | {'yes' if p.get('search_capable') else 'no'} | {sched} | {attempted} | {ok_n} | {partial_n} | {blocked_n} | {failed_n} | {', '.join(sorted(covered)) or 'none'} | {', '.join(sorted(no_cov)) or 'none'} |")
+    lines += ["",
+              "- Statuses come from adapter-visible signals only:",
+              "  - `Attempted` counts queries entered into the execution loop; `OK`, `Partial`, `Blocked` and `Failed` are their observed outcomes.",
+              "  - `OK` means an adapter request progressed without recorded errors; it is not proof that the endpoint returned relevant or valid vacancies.",
+              "  - `Partial` means a request progressed but errors were recorded.",
+              "  - `Blocked` means no effective request (budget/restriction stop reached, or the board does not support that query) or a restriction/challenge signal.",
+              "  - `Failed` means error(s) were recorded with no observable request progress.",
+              "- `Tracks w/ coverage` lists configured tracks with at least one `OK` or `Partial` outcome on that board; `Tracks no coverage` lists all remaining configured tracks, including unscheduled, blocked and failed."]
+    missing = [tid for tid in (meta.get('title_tracks') or {}) if tid not in scheduled_tracks]
+    if missing:
+        lines += ["", f"- Tracks not scheduled this run (rotation will cover on later runs): {', '.join(missing)}"]
+    lines += ["",
               "## Scoring model", "",
               "- `match_score` is a deterministic requirement-gated reality score based on exact resume facts.",
               "- Mandatory gaps cap the score at 69; an unmet degree field or core domain years caps at 49; two or more mandatory gaps cap at 39.",
@@ -3718,8 +4283,11 @@ def write_report(records, cfg, meta):
         lines.append("- No strong matches yet.")
     lines += ["", "## Limitations", "",
               "- Scores are deterministic requirement-gated reality scores, not official ATS scores.",
-              "- No keyword search or rotation is used. Locations come from each board's filter "
-              "or from real vacancy text; zero results are reported as zero.",
+              "- Search-capable boards receive representative role-focused queries derived from configured title tracks plus geographic/workplace units.",
+              "- Catalogue boards keep catalogue retrieval; retrieved listings are assessed against title-track vocabulary without forcing unsupported keyword search.",
+              "- Title-track coverage is rotated across runs within existing board/runtime budgets so no single track monopolizes discovery.",
+              "- Query execution statuses describe observable request/error signals only; `OK` does not verify the validity or relevance of remote vacancies.",
+              "- Locations come from each board's filter or from real vacancy text; zero results are reported as zero.",
               "- robots.txt is ignored by explicit user instruction; the user accepts "
               "accountability for access decisions.",
               "- CAPTCHA, login, and access checks are completed manually in Browse; the "
@@ -3733,6 +4301,7 @@ def write_report(records, cfg, meta):
 
 
 def save_outputs(records, cfg, meta):
+    annotate_title_track_matches(records)
     score_all(records, cfg["_resume_text"])
     write_briefs(records)
     save_jobs(records)
@@ -3820,11 +4389,13 @@ def main():
     # AI enhancement layer: read from CONFIG; opt-in per run
     global AI_ENHANCEMENT_ENABLED
     AI_ENHANCEMENT_ENABLED = cfg.get("ai_enhancement", {}).get("enabled", False)
+    configure_title_tracks(cfg)
     units = generate_units(cfg)
     runtime_minutes = 15.0
     deadline = time.monotonic() + runtime_minutes * 60
     log(f"Config loaded; {len(cfg.get('search_units', []))} search units across "
-        f"{sum(1 for b in cfg['boards'] if b.get('enabled'))} enabled boards")
+        f"{sum(1 for b in cfg['boards'] if b.get('enabled'))} enabled boards; "
+        f"{len(TITLE_TRACKS)} title tracks loaded")
     log(f"Overall runtime budget: {runtime_minutes:g} minutes")
     log("Master resume read-only: " + CONFIG_FILE.name)
     records, by_url = load_jobs()
@@ -3832,7 +4403,9 @@ def main():
     initial = len(records)
     log(f"Loaded {initial} existing vacancies from {JOBS_FILE.name}")
     meta = {"discovered": 0, "duplicates": 0, "new": 0, "excluded": 0, "queries": [],
-            "boards": {}, "board_stats": {}, "errors": {}, "handoff": {}}
+            "boards": {}, "board_stats": {}, "errors": {}, "handoff": {},
+            "title_tracks": {t["id"]: {"priority": t["priority"], "terms": len(t["terms"])} for t in TITLE_TRACKS},
+            "track_plan": {}}
     for r in records.values():
         if is_excluded(r) and r.get("status") != "excluded":
             r["status"] = "excluded"
@@ -3876,14 +4449,22 @@ def main():
                 meta["errors"].setdefault(name, []).append("no adapter registered")
                 save_outputs(records, cfg, meta)
                 continue
-            scheduled = units[name]
+            budget = board_budget(cfg, name)
+            base_units = units[name]
+            scheduled, plan_info = build_board_query_plan(cfg, b, base_units, budget)
             if b.get("catalogue"):
                 scheduled = scheduled[:1]
-            log(f"Searching {name} ({len(scheduled)} unit run(s)) ...")
+            track_query_count = int(plan_info.get("queries_total", 0) or plan_info.get("title_track_queries", 0) or 0)
+            stats = new_board_stats(budget, len(base_units) + track_query_count, len(scheduled))
+            stats["title_tracks"] = plan_info
+            stats["track_query_exec"] = []
+            meta["track_plan"][name] = plan_info
+            if track_query_count:
+                log(f"Searching {name} ({len(scheduled)} planned run(s): {len(base_units)} geo + {track_query_count} title-track queries; tracks={','.join(plan_info.get('track_ids', []))}) ...")
+            else:
+                log(f"Searching {name} ({len(scheduled)} unit run(s)) ...")
             discovered_before = meta["discovered"]
             page = ctx.new_page()
-            budget = board_budget(cfg, name)
-            stats = new_board_stats(budget, len(units[name]), len(scheduled))
             cap = float(budget.get("time_budget_seconds") or 0)
             board_deadline = (min(deadline, time.monotonic() + cap) if cap > 0 else deadline)
             if not budget_left(board_deadline, stats):
@@ -3895,10 +4476,32 @@ def main():
                 continue
             try:
                 for q in scheduled:
+                    CURRENT_UNIT.update({"track_id": "unknown", "query_term": "", "query_kind": "geo"})
                     CURRENT_UNIT.update(q)
                     CURRENT_UNIT["catalogue"] = bool(b.get("catalogue"))
+                    qrec = {
+                        "track": q.get("track_id", "geo"),
+                        "query": q.get("query_term") or q.get("label", ""),
+                        "kind": q.get("query_kind", "geo"),
+                        "unit": q.get("id", "unknown"),
+                        "status": "attempted",
+                    }
+                    stats.setdefault("track_query_exec", []).append(qrec)
+                    if not budget_left(board_deadline, stats):
+                        qrec["status"] = "blocked"
+                        qrec["reason"] = "runtime/board budget reached before execution"
+                        note_skip(stats, "runtime budget reached")
+                        continue
+                    if int(stats.get("restriction_stops", 0)) > 0:
+                        # board already in restriction-stopped state; do not claim execution
+                        qrec["status"] = "blocked"
+                        qrec["reason"] = "board already stopped after restriction/challenge"
+                        note_skip(stats, "board stopped after restriction signal")
+                        continue
+                    before = query_exec_snapshot(stats, meta, name)
                     adapters[name](ctx, page, cfg, [q], records, by_id, by_url,
                                    meta, budget, stats, board_deadline)
+                    classify_query_execution(stats, meta, name, qrec, before)
             except Exception as e:
                 msg = f"{type(e).__name__}: {str(e)[:180]}"
                 log(f"{name} failed: {msg}")
@@ -3906,6 +4509,10 @@ def main():
                 meta["errors"].setdefault(name, []).append(msg)
                 meta["boards"][name] = "failed after partial results"
                 meta["board_stats"][name] = stats
+                tqs = stats.get("track_query_exec") or []
+                if tqs and tqs[-1].get("status") == "attempted":
+                    tqs[-1]["status"] = "failed"
+                    tqs[-1]["reason"] = msg[:160]
             if b.get("handoff_enabled"):
                 challenge = challenge_from_run(name, meta, stats, page)
                 if challenge:
@@ -3942,16 +4549,38 @@ def main():
             page = ctx.new_page()
             budget = board_budget(cfg, name)
             stats = new_board_stats(budget, len(units[name]), len(scheduled))
+            stats["track_query_exec"] = []
             cap = float(budget.get("time_budget_seconds") or 0)
             board_deadline = (min(deadline, time.monotonic() + cap)
                               if cap > 0 else deadline)
             discovered_before = meta["discovered"]
             try:
                 for q in scheduled:
+                    CURRENT_UNIT.update({"track_id": "unknown", "query_term": "", "query_kind": "geo"})
                     CURRENT_UNIT.update(q)
                     CURRENT_UNIT["catalogue"] = bool(b.get("catalogue"))
+                    qrec = {
+                        "track": q.get("track_id", "geo"),
+                        "query": q.get("query_term") or q.get("label", ""),
+                        "kind": q.get("query_kind", "geo"),
+                        "unit": q.get("id", "unknown"),
+                        "status": "attempted",
+                    }
+                    stats.setdefault("track_query_exec", []).append(qrec)
+                    if not budget_left(board_deadline, stats):
+                        qrec["status"] = "blocked"
+                        qrec["reason"] = "runtime/board budget reached before execution"
+                        note_skip(stats, "runtime budget reached")
+                        continue
+                    if int(stats.get("restriction_stops", 0)) > 0:
+                        qrec["status"] = "blocked"
+                        qrec["reason"] = "board already stopped after restriction/challenge"
+                        note_skip(stats, "board stopped after restriction signal")
+                        continue
+                    before = query_exec_snapshot(stats, meta, name)
                     adapters[name](ctx, page, cfg, [q], records, by_id, by_url,
                                    meta, budget, stats, board_deadline)
+                    classify_query_execution(stats, meta, name, qrec, before)
                 retry_challenge = challenge_from_run(name, meta, stats, page)
                 if retry_challenge:
                     backoff(budget, stats)
@@ -3964,6 +4593,10 @@ def main():
                 msg = f"{type(e).__name__}: {str(e)[:180]}"
                 meta["errors"].setdefault(name, []).append(msg)
                 meta["boards"][name] = "partial after handoff"
+                tqs = stats.get("track_query_exec") or []
+                if tqs and tqs[-1].get("status") == "attempted":
+                    tqs[-1]["status"] = "failed"
+                    tqs[-1]["reason"] = msg[:160]
             meta["discovered"] = discovered_before + stats["listings"]
             save_outputs(records, cfg, meta)
             page.close()
