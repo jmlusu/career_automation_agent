@@ -45,6 +45,20 @@ jobs:
               js.TRACK_STATE_FILE = td / "track_state.json"
               js.REPORT_FILE = td / "report.md"
 
+              # Config stores a Windows absolute master-resume path; point the
+              # offline check at the tracked resume copy on the CI runner.
+              resume_src = Path("Master_Resume/Jacob Mlusu Master Resume 2026.md")
+              assert resume_src.is_file(), resume_src
+              resume_copy = td / "master_resume.md"
+              resume_copy.write_text(resume_src.read_text(encoding="utf-8"), encoding="utf-8")
+              cfg_text = Path("JobSearch/job_search.md").read_text(encoding="utf-8")
+              cfg_text = cfg_text.replace(
+                  "C:/Users/jmlus/OneDrive/Documents/Career/Master_Resume/Jacob Mlusu Master Resume 2026.md",
+                  str(resume_copy).replace("\\", "/"),
+              )
+              js.CONFIG_FILE = td / "job_search.md"
+              js.CONFIG_FILE.write_text(cfg_text, encoding="utf-8")
+
               cfg = js.load_config()
               js.configure_profile(cfg)
               js.configure_title_tracks(cfg)
