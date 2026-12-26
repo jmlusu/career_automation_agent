@@ -325,7 +325,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /jobs/search URL with keywords + location; public /jobs/view detail pages",
       "limitations": "No date filter applied; promoted and loosely related results occur. Most restrictive board: request volume is deliberately not increased.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -435,7 +435,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /?search_keywords=<keyword> GET results page; /job/<slug>/ or /?post_type=job_listing&p=<id> detail pages with full descriptions",
       "limitations": "Malawi-only public job board. Keyword-only search: one results page per query because 'Load more' is AJAX and not wired; location and category filters are not passed. Older results keep genuine listing metadata as pending detail instead of spending a throttled detail request; expired detail pages are skipped. RSS feed exists but is not used. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -472,7 +472,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /?search_keywords=<keyword> GET results page; /job/<numeric-id>/ detail pages with full descriptions",
       "limitations": "Malawi-only public job board with numeric vacancy IDs. Keyword-only search: one results page per query because 'Load more' is not wired; location and category filters are not passed. Older results keep genuine listing metadata as pending detail instead of spending a throttled detail request; expired detail pages are skipped. Cross-board duplicates are merged only by source ID or canonical URL. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -509,7 +509,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public JSON API GET /api/jobs?page=<n>&limit=30&query=<keyword>; full descriptions are included in each API item; /jobs/<public-slug> detail pages",
       "limitations": "Malawi-first talent marketplace. Keyword-only public API; descriptions are embedded so there is no detail budget. Listings may be published on behalf of employers; some vacancies overlap other Malawi boards under different URLs. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 0,
         "delay_seconds": 1.0,
@@ -544,7 +544,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /jobs?keyword=<keyword> GET results; /jobs/<slug> detail pages with schema.org JobPosting JSON-LD",
       "limitations": "Malawi-only public job board. Keyword-only search; one results page per query because further pagination is not wired. Full description, dates, employer and location come from the detail page's JobPosting JSON-LD. Some premium listings may require paid access and are never bypassed.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -580,7 +580,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public curated /jobs catalogue; /browse/<slug>-<8-hex-id> detail pages with full descriptions",
       "limitations": "Malawi-only curated catalogue with no keyword-search endpoint. Only the first family query is used each run and the remaining scheduled queries are recorded as skipped; the page returns a fixed set of recent listings. Location and closing information come from real listing text. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -615,7 +615,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /?s=<keyword> GET results; /jobs/<sector>/<slug>-<numeric-id>/ detail pages with .jobseek-job-description content",
       "limitations": "Malawi-only public job board. Keyword-only search; one results page per query because further pagination is not wired. Detail pages provide type, posted date, expiry date, employer and full description. Older results keep genuine listing metadata as pending detail without a detail request. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -651,7 +651,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /marketplace/jobs?q=<keyword> GET results; /marketplace/listing/<slug>/ detail pages with schema.org JobPosting JSON-LD",
       "limitations": "Malawi marketplace job board. Uses only the allowed marketplace ?q= filter endpoint; the site-wide ?s= search is disallowed by robots.txt and is never used. One results page per query; detail pages provide full descriptions, dates and employer. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_details": 15,
         "delay_seconds": 1.5,
@@ -694,7 +694,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "live public/login board; challenge or login handoff via Browse",
       "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
@@ -730,7 +730,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public client-side job catalogue at /jobs; cards and detail panel rendered from Firestore; no keyword URL or per-job URL",
       "limitations": "Malawi-focused job board with no URL-based keyword search, so only the first family query is used each run and the remaining scheduled queries are recorded as skipped. Detail descriptions are read from each card's detail panel. A synthetic ?job=<slug> query key gives each vacancy a stable identity; the real board URL is kept as source_url. No access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -766,7 +766,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /country/87/malawi catalogue; /job/<id>/<slug> detail pages with full descriptions and employer apply links",
       "limitations": "Public UN/NGO catalogue with no URL keyword search, so only the first unit is used and each listing is classified from real text. robots.txt allows the country and job paths used here. The employer apply URL, when visible, is stored as canonical_url for cross-board dedupe. No login and no access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -803,7 +803,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /job-location/malawi/ catalogue; /job/<slug>/ detail pages with full descriptions",
       "limitations": "Malawi location catalogue with no URL keyword search, so only the first unit is used and each listing is classified from real text. robots.txt allows the job and job-location paths used here. Detail pages provide employer, dates, eligibility and full description. No login and no access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -840,7 +840,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /search catalogue; /jobs/<id> detail pages with full descriptions",
       "limitations": "Public international impact-sector catalogue with no stable unit URL, so only the first unit is used and each listing is classified from real text. robots.txt has no blanket disallow. Cloudflare verification was seen from one raw client, so the board stops on verification signals. No login and no access-control bypass.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -878,7 +878,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "public /duty_stations/malawi catalogue; /vacancies/<id> detail pages with full descriptions",
       "limitations": "Documented exception: robots.txt disallows all User-agent: * paths, but this board is enabled by explicit user instruction. Use only the public Malawi duty-station catalogue and vacancy pages, with no access-control bypass. There is no URL keyword search, so only the first unit is used and each listing is classified from real text. Cloudflare verification was observed on detail pages, so verification or access-denied signals stop the board and honest pending_detail listings are kept; no description is invented.",
       "budget": {
-        "max_searches": 15,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 12,
@@ -915,7 +915,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "live public/login board; challenge or login handoff via Browse",
       "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
@@ -951,7 +951,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "live public/login board; challenge or login handoff via Browse",
       "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
@@ -987,7 +987,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "live public/login board; challenge or login handoff via Browse",
       "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
@@ -1023,7 +1023,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
       "method": "live public/login board; challenge or login handoff via Browse",
       "limitations": "robots.txt is ignored by explicit user instruction; the user accepts accountability. CAPTCHA, login, and access checks are completed manually in Browse; the engine never automates solving and uses no proxies or identity rotation.",
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
@@ -1069,7 +1069,7 @@ The script searches every enabled board, normalises and deduplicates real vacanc
         "remote_any"
       ],
       "budget": {
-        "max_searches": 5,
+        \"max_searches\": 20,
         "max_pages_per_search": 1,
         "max_listings": 20,
         "max_details": 10,
